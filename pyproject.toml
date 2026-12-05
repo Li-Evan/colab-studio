@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "colab-studio"
+version = "0.2.0"
+description = "Google Colab / AI Ultra 标准化云端工作站：支持本地 Web 控制台、统一 CLI（cws）与 AI Agent Skill 的模型准备、推理与 LoRA 微调"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = [
+    "google-colab",
+    "llm",
+    "diffusers",
+    "lora",
+    "vllm",
+    "fastapi",
+    "ai-workstation",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "pillow>=10.4.0",
+    "python-dotenv>=1.0.1",
+    "pyyaml>=6.0.1",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Li-Evan/colab-studio"
+Repository = "https://github.com/Li-Evan/colab-studio"
+Issues = "https://github.com/Li-Evan/colab-studio/issues"
+
+[project.scripts]
+cws = "colab_studio.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["colab_studio", "remote"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"models.yaml" = "colab_studio/_bundled/models.yaml"
+"static/index.html" = "colab_studio/_bundled/static/index.html"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

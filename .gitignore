@@ -1,0 +1,28 @@
+# Local environment & runtime state
+.venv/
+.env
+.env.*
+!.env.example
+.state/
+outputs/
+.*.lock
+*.log
+
+# Python build & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,1875 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab Studio · Colab Image Studio</title>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --surface: #13161e;
+      --surface-2: #1b1f2a;
+      --surface-3: #222838;
+      --border: #2a3040;
+      --text: #eef1f7;
+      --muted: #8e97aa;
+      --accent: #4f8cff;
+      --accent-hover: #3b7bff;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      font-size: 14px;
+    }
+
+    header {
+      height: 58px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+    .brand-sub { font-size: 11px; color: var(--muted); font-weight: 400; }
+
+    .nav-tabs { display: flex; gap: 6px; background: var(--bg); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+    .nav-tab {
+      border: none; background: transparent; color: var(--muted); padding: 6px 14px; border-radius: 7px;
+      cursor: pointer; font-size: 13px; font-weight: 500; transition: all .15s;
+    }
+    .nav-tab:hover { color: var(--text); }
+    .nav-tab.active { background: var(--surface-2); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.3); }
+
+    .header-right { display: flex; align-items: center; gap: 10px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px; font-size: 12px;
+      padding: 5px 10px; border-radius: 999px; background: var(--surface-2);
+      border: 1px solid var(--border); white-space: nowrap; max-width: 340px;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .dot.ready { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,.5); }
+    .dot.loading { background: var(--warn); animation: pulse 1.2s infinite; }
+    .dot.error, .dot.disconnected { background: var(--err); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+    .btn {
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 500;
+      transition: all .15s; display: inline-flex; align-items: center; gap: 5px; text-decoration: none;
+    }
+    .btn:hover:not(:disabled) { border-color: #44506a; background: var(--surface-3); }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger { background: rgba(239,68,68,.14); border-color: rgba(239,68,68,.4); color: #fca5a5; }
+    .btn-danger:hover:not(:disabled) { background: rgba(239,68,68,.24); }
+    .btn-ok { background: rgba(34,197,94,.14); border-color: rgba(34,197,94,.4); color: #86efac; }
+
+    main { flex: 1; overflow-y: auto; padding: 18px 20px 28px; }
+    .panel { display: none; max-width: 1180px; margin: 0 auto; }
+    .panel.active { display: block; }
+
+    .grid-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; margin-bottom: 16px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; margin-bottom: 16px;
+    }
+    .card-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      margin-bottom: 12px; flex-wrap: wrap;
+    }
+    .card-title { font-size: 14px; font-weight: 600; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .err-inline { color: #fca5a5; font-size: 12px; }
+
+    .form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; margin-bottom: 10px; }
+    .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 120px; }
+    .field label { font-size: 11px; color: var(--muted); }
+    input, select, textarea {
+      background: var(--bg); border: 1px solid var(--border); color: var(--text);
+      padding: 7px 10px; border-radius: 8px; font-size: 13px; font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+    textarea { resize: vertical; }
+
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 500;
+      border: 1px solid var(--border); background: var(--surface-2); margin-right: 4px;
+    }
+    .badge.chat { color: #93c5fd; border-color: rgba(79,140,255,.35); background: rgba(79,140,255,.12); }
+    .badge.image { color: #d8b4fe; border-color: rgba(167,139,250,.35); background: rgba(167,139,250,.12); }
+    .badge.video { color: #5eead4; border-color: rgba(20,184,166,.35); background: rgba(20,184,166,.12); }
+    .badge.cached { color: #86efac; border-color: rgba(34,197,94,.35); background: rgba(34,197,94,.12); }
+    .badge.warn { color: #fcd34d; border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.12); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .actions-cell { text-align: right; white-space: nowrap; }
+    .actions-cell .btn { margin-left: 6px; }
+
+    .filter-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .chip {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--muted); cursor: pointer;
+    }
+    .chip.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    .log-box {
+      background: #07080c; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; line-height: 1.5; max-height: 220px; overflow-y: auto;
+      white-space: pre-wrap; word-break: break-word; color: #cbd5e1;
+    }
+
+    .sub-tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .chat-box { display: flex; flex-direction: column; gap: 12px; min-height: 300px; max-height: 52vh; overflow-y: auto; padding: 6px 2px; margin-bottom: 12px; }
+    .msg { padding: 10px 14px; border-radius: 10px; max-width: 85%; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+    .msg.user { align-self: flex-end; background: rgba(79,140,255,.18); border: 1px solid rgba(79,140,255,.35); }
+    .msg.assistant { align-self: flex-start; background: var(--surface-2); border: 1px solid var(--border); }
+    .msg-meta { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+    .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; margin-top: 14px; }
+    .media-card {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .media-card img, .media-card video { width: 100%; background: #000; display: block; max-height: 360px; object-fit: contain; }
+    .media-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .media-prompt { font-size: 12px; color: var(--text); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+    .code-snippet {
+      background: #07080c; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #a5f3fc;
+      overflow-x: auto; white-space: pre; line-height: 1.55;
+    }
+
+    .banner-warn {
+      background: rgba(245,158,11,.10); border: 1px solid rgba(245,158,11,.38); color: #fde68a;
+      border-radius: 10px; padding: 10px 14px; margin-bottom: 14px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .link-btn {
+      background: none; border: none; color: var(--text); font: inherit; font-weight: 600;
+      cursor: pointer; padding: 0; text-decoration: underline dotted var(--muted);
+    }
+    .link-btn:hover { color: var(--accent); }
+
+    .toast {
+      position: fixed; right: 18px; bottom: 18px; background: var(--surface-2); border: 1px solid var(--border);
+      padding: 10px 14px; border-radius: 10px; font-size: 13px; max-width: 420px; z-index: 99;
+      box-shadow: 0 10px 30px rgba(0,0,0,.45); display: none;
+    }
+    .toast.show { display: block; }
+    .toast.err { border-color: rgba(239,68,68,.55); color: #fecaca; }
+    .toast.ok { border-color: rgba(34,197,94,.55); color: #bbf7d0; }
+
+    dialog {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px; width: min(520px, 92vw); margin: auto;
+    }
+    dialog::backdrop { background: rgba(0,0,0,.65); }
+
+    .consent-status {
+      border-radius: 10px; padding: 11px 13px; margin-bottom: 12px; font-size: 13px; line-height: 1.5;
+      border: 1px solid var(--border); background: var(--surface-2); display: flex; align-items: flex-start; gap: 9px;
+    }
+    .consent-status.running { border-color: rgba(79,140,255,.45); background: rgba(79,140,255,.10); color: #dbeafe; }
+    .consent-status.succeeded { border-color: rgba(34,197,94,.45); background: rgba(34,197,94,.12); color: #bbf7d0; }
+    .consent-status.failed, .consent-status.cancelled { border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.10); color: #fecaca; }
+    .consent-steps { margin: 0 0 12px 18px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+    .consent-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .consent-logs { margin-top: 8px; }
+    .consent-logs summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Colab Studio</span>
+      <span class="brand-sub">Colab Image Studio · Ultra Workstation</span>
+    </div>
+
+    <div class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-tab="prepare">1. 模型准备</button>
+      <button class="nav-tab" data-tab="playground">2. 模型使用</button>
+      <button class="nav-tab" data-tab="training">3. LoRA 训练</button>
+    </div>
+
+    <div class="header-right">
+      <div class="pill" id="runnerPill" title="远端推理服务健康状态">
+        <span class="dot disconnected" id="runnerDot"></span>
+        <span id="runnerText">未连接远端推理服务</span>
+      </div>
+      <div class="pill" id="usagePill" title="Google Colab 算力额度">
+        <span id="usageText">CCU: 点击刷新</span>
+      </div>
+      <button class="btn" id="btnRefreshAll">刷新</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- ═══════════════ TAB 1: MODEL PREPARATION & MACHINES ═══════════════ -->
+    <section class="panel active" id="tab-prepare">
+      <div class="banner-warn" id="doctorBanner" style="display:none;">
+        <div id="doctorBannerText">正在检查本机 Colab 与 Google Drive 环境...</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;" id="doctorBannerActions"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Colab 机器与隧道控制</span>
+            <button class="btn" id="btnDoctor">环境体检</button>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label>会话名称 (session)</label>
+              <input id="mSession" value="pony-v7" />
+            </div>
+            <div class="field">
+              <label>硬件档位与费率</label>
+              <select id="mGpu"></select>
+            </div>
+          </div>
+          <div class="form-row" style="align-items:center;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+              <input type="checkbox" id="mMountDrive" checked /> 启动时自动挂载 Google Drive
+            </label>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-primary" id="btnMachineUp">启动并挂载 Drive</button>
+            <button class="btn" id="btnTunnelStart">建立本地隧道</button>
+            <button class="btn" id="btnTunnelStop">断开隧道</button>
+            <button class="btn btn-danger" id="btnMachineStop">关机并核验账单</button>
+          </div>
+          <div class="muted" id="tunnelSummary">隧道状态：检查中...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">当前活跃 Colab 实例</span>
+            <button class="btn" id="btnScanCache">扫描 Drive 缓存</button>
+          </div>
+          <div id="machinesList" class="muted">加载中...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            <span class="card-title">模型库与准备阶段（下载到 Drive / 部署到 GPU）</span>
+            <div class="filter-bar" id="capFilters">
+              <button class="chip active" data-cap="all">全部</button>
+              <button class="chip" data-cap="chat">对话</button>
+              <button class="chip" data-cap="image">生图</button>
+              <button class="chip" data-cap="video">生视频</button>
+            </div>
+          </div>
+          <button class="btn" id="btnOpenAddModel">+ 添加自定义模型</button>
+        </div>
+
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>模型</th>
+                <th>能力 / 引擎</th>
+                <th>推荐卡 / 体积</th>
+                <th>Drive 缓存</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="modelsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">实时执行任务与日志</span>
+          <span class="muted" id="activeTaskTitle">暂无运行中任务</span>
+        </div>
+        <div id="tasksBar" class="filter-bar" style="margin-bottom:10px;"></div>
+        <div class="err-inline" id="taskPollStatus" style="margin-bottom:6px;"></div>
+        <pre class="log-box" id="taskLogBox">点击上方“下载”或“部署”按钮后，此处会实时显示步骤日志。</pre>
+      </div>
+    </section>
+
+    <!-- ═══════════════ TAB 2: MODEL PLAYGROUND (CHAT / IMAGE / VIDEO) ═══════════════ -->
+    <section class="panel" id="tab-playground">
+      <div class="card" style="padding:12px 16px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div class="sub-tabs" style="margin-bottom:0;">
+            <button class="chip active" data-play="image">生图 (Image)</button>
+            <button class="chip" data-play="chat">对话 / 视觉 (Chat)</button>
+            <button class="chip" data-play="video">生视频 (Video)</button>
+          </div>
+          <div class="muted" id="deployedBanner">当前远端模型：未连接（仍可浏览本地 outputs/ 历史）</div>
+        </div>
+        <div class="banner-warn" id="playCapNotice" style="display:none;margin-top:10px;margin-bottom:0;"></div>
+      </div>
+
+      <!-- Image Playground -->
+      <div class="play-view" id="play-image">
+        <div class="card">
+          <div class="form-row">
+            <div class="field" style="flex:3;">
+              <label>正向提示词 (Prompt)</label>
+              <textarea id="imgPrompt" rows="2" placeholder="输入画面描述，例如：score_9, a red fox in neon rain..."></textarea>
+            </div>
+            <div class="field" style="flex:2;">
+              <label>负向提示词 (Negative Prompt，可选)</label>
+              <textarea id="imgNeg" rows="2" placeholder="low quality, blurry..."></textarea>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>宽</label><input id="imgW" type="number" step="16" value="1024" /></div>
+            <div class="field"><label>高</label><input id="imgH" type="number" step="16" value="1024" /></div>
+            <div class="field"><label>步数</label><input id="imgSteps" type="number" value="30" /></div>
+            <div class="field"><label>CFG</label><input id="imgCfg" type="number" step="0.5" value="4.0" /></div>
+            <div class="field"><label>Seed (留空随机)</label><input id="imgSeed" type="number" placeholder="随机" /></div>
+            <button class="btn btn-primary" id="btnGenImage" style="height:34px;">生成图片</button>
+          </div>
+          <div class="muted" id="imageHistoryStatus"></div>
+        </div>
+        <div class="gallery" id="imageGallery"></div>
+      </div>
+
+      <!-- Chat Playground -->
+      <div class="play-view" id="play-chat" style="display:none;">
+        <div class="card">
+          <div class="form-row">
+            <div class="field" style="flex:3;">
+              <label>System Prompt（可选）</label>
+              <input id="chatSystem" placeholder="你是一个专业助手..." />
+            </div>
+            <div class="field"><label>Temperature</label><input id="chatTemp" type="number" step="0.1" value="0.7" /></div>
+            <div class="field"><label>Max Tokens</label><input id="chatMaxTok" type="number" value="1024" /></div>
+            <button class="btn" id="btnClearChat" style="height:34px;">新对话</button>
+          </div>
+          <div class="chat-box" id="chatMessages">
+            <div class="muted" style="text-align:center;padding:40px 0;">部署 chat 模型后即可直接对话；多模态模型可附带图片提问。</div>
+          </div>
+          <div class="form-row" style="margin-bottom:0;">
+            <div class="field" style="flex:4;">
+              <textarea id="chatInput" rows="2" placeholder="输入消息，Ctrl/Cmd + Enter 发送..."></textarea>
+            </div>
+            <div class="field" style="flex:1;min-width:140px;">
+              <label>附带图片（VLM 可选）</label>
+              <input id="chatImageFile" type="file" accept="image/*" />
+            </div>
+            <button class="btn btn-primary" id="btnSendChat" style="height:38px;">发送</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Video Playground -->
+      <div class="play-view" id="play-video" style="display:none;">
+        <div class="card">
+          <div class="form-row">
+            <div class="field" style="flex:3;">
+              <label>视频提示词 (Prompt)</label>
+              <textarea id="vidPrompt" rows="2" placeholder="描述镜头、主体和动作..."></textarea>
+            </div>
+            <div class="field" style="flex:2;">
+              <label>负向提示词</label>
+              <textarea id="vidNeg" rows="2" placeholder="blurry, distorted..."></textarea>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>宽</label><input id="vidW" type="number" step="16" value="832" /></div>
+            <div class="field"><label>高</label><input id="vidH" type="number" step="16" value="480" /></div>
+            <div class="field"><label>帧数</label><input id="vidFrames" type="number" value="49" /></div>
+            <div class="field"><label>FPS</label><input id="vidFps" type="number" value="16" /></div>
+            <div class="field"><label>步数</label><input id="vidSteps" type="number" value="30" /></div>
+            <div class="field"><label>CFG</label><input id="vidCfg" type="number" step="0.5" value="5.0" /></div>
+            <button class="btn btn-primary" id="btnGenVideo" style="height:34px;">生成视频</button>
+          </div>
+          <div class="muted" id="videoHistoryStatus"></div>
+        </div>
+        <div class="gallery" id="videoGallery"></div>
+      </div>
+    </section>
+
+    <!-- ═══════════════ TAB 3: LORA TRAINING (CLI + AGENT FIRST) ═══════════════ -->
+    <section class="panel" id="tab-training">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">给 Codex / CLI 的标准训练工作流</span>
+          </div>
+          <div class="code-snippet"># 1. 用 0 CCU 免费 CPU 上传本地数据到 Google Drive
+cws train dataset-upload ./my_data.jsonl --name demo-sft --json
+
+# 2. 启动后台 LoRA 训练（自动同步 Checkpoint 回 Drive + 内核保活）
+cws train start --model qwen2.5-7b --dataset demo-sft --type llm_lora --gpu L4 --epochs 2 --json
+
+# 3. 轮询步数、Loss 与远端日志
+cws train status &lt;job_id&gt; --json
+cws train logs &lt;job_id&gt;
+
+# 4. 训完把 LoRA 注册进模型库，直接切回「模型使用」测试
+cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json
+
+# 5. 关机并输出防幽灵扣费账单
+cws machine stop -s cws-train-qwen2.5-7b --json</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">快速提交 LoRA 训练任务</span>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label>底座模型（仅显示已支持训练的模型）</label>
+              <select id="trModel"></select>
+            </div>
+            <div class="field">
+              <label>训练类型</label>
+              <select id="trType">
+                <option value="llm_lora">llm_lora (纯文本 QLoRA/LoRA)</option>
+                <option value="image_lora">image_lora (SDXL 图片 LoRA)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label>Drive 数据集名称</label>
+              <input id="trDataset" placeholder="例如 demo-sft" />
+            </div>
+            <div class="field">
+              <label>显卡</label>
+              <select id="trGpu"></select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>Epochs</label><input id="trEpochs" type="number" step="0.5" value="2" /></div>
+            <div class="field"><label>LoRA r</label><input id="trLoraR" type="number" value="16" /></div>
+            <div class="field"><label>Batch</label><input id="trBatch" type="number" value="2" /></div>
+            <button class="btn btn-primary" id="btnStartTrain" style="height:34px;">提交训练</button>
+          </div>
+          <div class="muted">Checkpoint 与最终 LoRA 权重会自动同步至 Google Drive，机器回收也不会丢。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">训练任务监控</span>
+          <button class="btn" id="btnRefreshTrain">刷新列表</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Job ID</th>
+                <th>类型 / 底座</th>
+                <th>数据集 / 显卡</th>
+                <th>状态 / 进度</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="trainJobsBody"></tbody>
+          </table>
+        </div>
+        <div style="margin-top:12px;">
+          <div class="muted" style="margin-bottom:6px;">选中任务远端训练日志：</div>
+          <pre class="log-box" id="trainLogBox">点击任务行中的“日志”查看远端 train.log。</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Deploy Modal -->
+  <dialog id="deployDialog">
+    <h3 style="margin-bottom:10px;" id="deployModalTitle">部署模型</h3>
+    <div class="muted" id="deployGuardMsg" style="margin-bottom:10px;"></div>
+    <div id="dpActiveSessions" class="filter-bar" style="margin-bottom:10px;display:none;"></div>
+    <div class="form-row">
+      <div class="field"><label>Colab 会话名</label><input id="dpSession" /></div>
+      <div class="field"><label>目标显卡</label><select id="dpGpu"></select></div>
+    </div>
+    <div class="form-row">
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <input type="checkbox" id="dpDriveCache" checked /> 优先从 Drive 拷贝到 NVMe（推荐）
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <input type="checkbox" id="dpOffload" /> 开启 CPU Offload（省显存）
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <input type="checkbox" id="dp4bit" /> 4-bit 量化（仅对话模型）
+      </label>
+      <label id="dpForceWrap" style="display:none;align-items:center;gap:6px;font-size:12px;color:#fca5a5;">
+        <input type="checkbox" id="dpForceGpu" /> 强制忽略显存/费率拦截继续部署
+      </label>
+    </div>
+    <div class="muted" id="dpDriveHint" style="margin-bottom:8px;display:none;"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+      <button class="btn" id="btnCancelDeploy">取消</button>
+      <button class="btn btn-primary" id="btnConfirmDeploy">确认部署并建隧道</button>
+    </div>
+  </dialog>
+
+  <!-- Add Model Modal -->
+  <dialog id="addModelDialog">
+    <h3 style="margin-bottom:12px;">添加自定义 HuggingFace 模型</h3>
+    <div class="form-row">
+      <div class="field"><label>唯一 Key（如 my-flux）</label><input id="amKey" placeholder="qwen3-8b" /></div>
+      <div class="field"><label>展示名称</label><input id="amName" placeholder="Qwen3 8B" /></div>
+    </div>
+    <div class="form-row">
+      <div class="field"><label>HuggingFace Repo ID</label><input id="amRepo" placeholder="Qwen/Qwen3-8B" /></div>
+    </div>
+    <div class="form-row">
+      <div class="field">
+        <label>能力类型</label>
+        <select id="amCap">
+          <option value="chat">chat (对话)</option>
+          <option value="image">image (生图)</option>
+          <option value="video">video (生视频)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>推理引擎</label>
+        <select id="amRuntime">
+          <option value="transformers">transformers (Chat/VLM)</option>
+          <option value="vllm">vllm (高吞吐 Chat)</option>
+          <option value="llama_cpp">llama_cpp (GGUF)</option>
+          <option value="diffusers_auto">diffusers_auto (通用生图)</option>
+          <option value="diffusers_auraflow">diffusers_auraflow</option>
+          <option value="diffusers_flux">diffusers_flux</option>
+          <option value="diffusers_sdxl">diffusers_sdxl</option>
+          <option value="diffusers_wan">diffusers_wan (Wan2.1)</option>
+          <option value="diffusers_ltx">diffusers_ltx (LTX-Video)</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="field"><label>推荐显卡</label><select id="amGpu"></select></div>
+      <div class="field"><label>最低显存 (GB)</label><input id="amVram" type="number" value="16" /></div>
+      <div class="field"><label>磁盘体积 (GB)</label><input id="amDisk" type="number" value="15" /></div>
+    </div>
+    <div class="form-row">
+      <div class="field"><label>备注</label><input id="amNotes" placeholder="可选说明" /></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+      <button class="btn" id="btnCancelAddModel">取消</button>
+      <button class="btn btn-primary" id="btnSaveModel">保存到模型库</button>
+    </div>
+  </dialog>
+
+  <!-- Google Drive Consent Modal -->
+  <dialog id="driveConsentDialog">
+    <h3 style="margin-bottom:10px;">Google Drive 一次性授权</h3>
+    <div class="consent-status running" id="dcStatusBox">
+      <span class="dot loading" id="dcStatusDot" style="margin-top:5px;"></span>
+      <span id="dcStatusText">正在启动本地回调服务并获取 Google 授权链接...</span>
+    </div>
+    <ol class="consent-steps">
+      <li>系统会弹出独立的 Google 授权小窗，并直接沿用当前浏览器里已登录的 Google 账号。</li>
+      <li>在 Google 页面勾选 <strong>Google Drive</strong> 权限并点击「允许」。</li>
+      <li>授权完成后本弹窗会自动检测并关闭，以后所有挂载均静默完成。</li>
+    </ol>
+    <div class="banner-warn" id="dcBlockedHint" style="display:none;margin-bottom:12px;">
+      <span>浏览器拦截了自动弹出的 Google 小窗，请点击下方「打开 Google 授权窗口」按钮继续。</span>
+    </div>
+    <div class="consent-actions">
+      <button class="btn btn-primary" id="btnOpenConsentPopup" disabled>打开 Google 授权窗口</button>
+      <button class="btn" id="btnCopyConsentUrl" disabled>复制授权链接</button>
+      <button class="btn btn-ok" id="btnRetryConsent" style="display:none;">重新发起授权</button>
+    </div>
+    <details class="consent-logs">
+      <summary>查看实时日志</summary>
+      <pre class="log-box" id="dcLogBox">等待输出...</pre>
+    </details>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:14px;">
+      <button class="btn btn-danger" id="btnCancelConsent">取消授权</button>
+      <button class="btn" id="btnHideConsent">后台等待</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = {
+      overview: null,
+      models: [],
+      gpus: [],
+      machines: [],
+      health: null,
+      doctor: null,
+      driveAuthorized: true,
+      driveCache: {},
+      imageRecords: new Map(),
+      capFilter: 'all',
+      playMode: 'image',
+      selectedTaskId: null,
+      runningTaskIds: new Set(),
+      sessionInputInitialized: false,
+      deployTargetKey: null,
+      chatMessages: [],
+      conversationId: null,
+      consentTaskId: null,
+      consentAuthUrl: null,
+      consentNavigatedUrl: null,
+      consentPopup: null,
+      consentPopupBlocked: false,
+      consentPollTimer: null,
+      consentAutoCloseTimer: null,
+    };
+
+    function nowClock() {
+      return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    }
+
+    function showToast(msg, type = 'ok') {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = `toast show ${type}`;
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => { el.className = 'toast'; }, 4200);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      const text = await res.text();
+      let data;
+      try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function el(tag, className, textContent) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (textContent !== undefined && textContent !== null) node.textContent = String(textContent);
+      return node;
+    }
+
+    function makeButton(label, className, onClick) {
+      const btn = el('button', className || 'btn', label);
+      btn.type = 'button';
+      btn.addEventListener('click', onClick);
+      return btn;
+    }
+
+    // Tabs
+    document.querySelectorAll('.nav-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.nav-tab').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+      });
+    });
+
+    document.querySelectorAll('[data-play]').forEach(btn => {
+      btn.addEventListener('click', () => switchPlayView(btn.dataset.play));
+    });
+
+    function switchPlayView(mode) {
+      state.playMode = mode;
+      document.querySelectorAll('[data-play]').forEach(b => b.classList.toggle('active', b.dataset.play === mode));
+      document.querySelectorAll('.play-view').forEach(v => { v.style.display = v.id === `play-${mode}` ? 'block' : 'none'; });
+      updatePlayCapNotice();
+    }
+
+    function updatePlayCapNotice() {
+      const box = document.getElementById('playCapNotice');
+      const h = state.health;
+      if (!h || h.status !== 'ready') {
+        box.style.display = 'none';
+        return;
+      }
+      const cap = h.capability || 'image';
+      if (cap !== state.playMode) {
+        const names = { image: '生图', chat: '对话 / 视觉', video: '生视频' };
+        box.textContent = `当前云端运行的是「${names[cap] || cap}」模型 (${h.model_key || h.model || '未知'})，不支持当前「${names[state.playMode] || state.playMode}」标签页。请先到「1. 模型准备」部署对应能力的模型。`;
+        box.style.display = 'block';
+      } else {
+        box.style.display = 'none';
+      }
+    }
+
+    document.querySelectorAll('#capFilters .chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#capFilters .chip').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.capFilter = btn.dataset.cap;
+        renderModelsTable();
+      });
+    });
+
+    function populateGpuSelect(selectEl, includeCpu = true, selected = 'L4') {
+      selectEl.replaceChildren();
+      const list = includeCpu ? state.gpus : state.gpus.filter(g => g.name !== 'CPU');
+      list.forEach(g => {
+        const opt = document.createElement('option');
+        opt.value = g.name;
+        opt.textContent = `${g.name} (${g.vram_gb ? g.vram_gb + 'GB, ' : ''}${g.ccu_per_hour} CCU/h)`;
+        if (g.name === selected) opt.selected = true;
+        selectEl.appendChild(opt);
+      });
+    }
+
+    function syncTrainTypeWithModel() {
+      const selKey = document.getElementById('trModel').value;
+      const model = state.models.find(m => m.key === selKey);
+      if (!model) return;
+      document.getElementById('trType').value = model.capability === 'image' ? 'image_lora' : 'llm_lora';
+    }
+    document.getElementById('trModel').addEventListener('change', syncTrainTypeWithModel);
+
+    async function loadOverview() {
+      const data = await api('/api/v1/overview');
+      state.overview = data;
+      state.models = data.models || [];
+      state.gpus = data.gpus || [];
+
+      const defGpu = data.defaults?.default_gpu || 'L4';
+      if (!state.sessionInputInitialized && data.defaults?.default_session) {
+        document.getElementById('mSession').value = data.defaults.default_session;
+        state.sessionInputInitialized = true;
+      }
+      if (!document.getElementById('mGpu').options.length) {
+        populateGpuSelect(document.getElementById('mGpu'), true, defGpu);
+        populateGpuSelect(document.getElementById('dpGpu'), false, defGpu);
+        populateGpuSelect(document.getElementById('amGpu'), false, defGpu);
+        populateGpuSelect(document.getElementById('trGpu'), false, defGpu);
+      }
+
+      const trModelSel = document.getElementById('trModel');
+      const prevTr = trModelSel.value;
+      trModelSel.replaceChildren();
+      const trainableModels = state.models.filter(m => m.supports_lora_training === true);
+      trainableModels.forEach(m => {
+        const opt = document.createElement('option');
+        opt.value = m.key;
+        opt.textContent = `${m.key} (${m.capability} · ${m.recommended_gpu})`;
+        trModelSel.appendChild(opt);
+      });
+      if (prevTr && trainableModels.some(m => m.key === prevTr)) {
+        trModelSel.value = prevTr;
+      }
+      syncTrainTypeWithModel();
+
+      renderTunnelSummary(data.tunnel);
+      renderModelsTable();
+      renderTasks(data.tasks || []);
+      renderTrainJobs(data.train_jobs || []);
+    }
+
+    function renderTunnelSummary(t) {
+      const summaryEl = document.getElementById('tunnelSummary');
+      if (t && t.running) {
+        summaryEl.style.color = '#86efac';
+        summaryEl.textContent = `隧道运行中：127.0.0.1:${t.local_port} → Colab(${t.session} · ${t.hardware || 'GPU'}) · 保活每 ${t.keepalive_interval}s`;
+      } else if (t && t.listening) {
+        summaryEl.style.color = '#fcd34d';
+        summaryEl.textContent = `外部隧道监听中：127.0.0.1:${t.local_port}（非本页面托管，推理已连通；如需在页面开关隧道请先停掉外部 make tunnel）`;
+      } else {
+        summaryEl.style.color = '';
+        summaryEl.textContent = '隧道状态：未启动（部署模型时会自动拉起，也可手动点击「建立本地隧道」）';
+      }
+    }
+
+    async function loadDoctor() {
+      const banner = document.getElementById('doctorBanner');
+      const textEl = document.getElementById('doctorBannerText');
+      const actionsEl = document.getElementById('doctorBannerActions');
+      try {
+        const d = await api('/api/v1/doctor');
+        state.doctor = d;
+        state.driveAuthorized = Boolean(d.colab_ext?.installed && d.drive_consent?.authorized);
+        const mountChk = document.getElementById('mMountDrive');
+        if (mountChk && mountChk.dataset.userTouched !== '1') {
+          mountChk.checked = state.driveAuthorized;
+          syncMachineUpLabel();
+        }
+        if (d.ready) {
+          banner.style.display = 'none';
+          return d;
+        }
+        const issues = [];
+        if (!d.colab_cli?.installed) issues.push('未安装 google-colab-cli');
+        if (!d.ssh_key?.ready) issues.push('缺少 ~/.ssh/id_ed25519 密钥');
+        if (d.colab_cli?.installed && !d.colab_ext?.installed) issues.push('未安装 colab-ext（无法静默挂载 Drive）');
+        if (d.colab_ext?.installed && !d.drive_consent?.authorized) issues.push('Google Drive 尚未完成一次性授权（下载到 Drive / 扫描缓存需先授权）');
+
+        textEl.textContent = `环境提示：${issues.join('；') || '存在未就绪项'}`;
+        actionsEl.replaceChildren();
+        if (d.colab_ext?.installed && !d.drive_consent?.authorized) {
+          actionsEl.appendChild(makeButton('一键授权 Google Drive', 'btn btn-primary', triggerDriveConsent));
+        }
+        actionsEl.appendChild(makeButton('重新体检', 'btn', () => loadDoctor()));
+        banner.style.display = 'flex';
+        return d;
+      } catch {
+        return null;
+      }
+    }
+
+    function isSafeGoogleConsentUrl(url) {
+      return typeof url === 'string' && url.startsWith('https://accounts.google.com/o/oauth2/');
+    }
+
+    function stopConsentPolling() {
+      if (state.consentPollTimer) {
+        clearInterval(state.consentPollTimer);
+        state.consentPollTimer = null;
+      }
+      if (state.consentAutoCloseTimer) {
+        clearTimeout(state.consentAutoCloseTimer);
+        state.consentAutoCloseTimer = null;
+      }
+    }
+
+    function closeConsentPopupWindow({ onlyIfBlank = false } = {}) {
+      const win = state.consentPopup;
+      if (!win) return;
+      try {
+        if (win.closed) {
+          state.consentPopup = null;
+          return;
+        }
+        if (onlyIfBlank) {
+          let href = '';
+          try { href = win.location.href; } catch { return; }
+          if (href !== 'about:blank') return;
+        }
+        win.close();
+      } catch {
+        // Cross-origin popup may block close; ignore gracefully.
+      }
+      state.consentPopup = null;
+    }
+
+    function openConsentPopupWindow(url = null) {
+      const w = 560;
+      const h = 720;
+      const left = Math.max(0, Math.round((window.screenX || 0) + (window.outerWidth - w) / 2));
+      const top = Math.max(0, Math.round((window.screenY || 0) + (window.outerHeight - h) / 2));
+      const features = `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`;
+
+      if (url) {
+        if (!isSafeGoogleConsentUrl(url)) {
+          showToast('检测到非法的授权链接，已拦截打开', 'err');
+          return false;
+        }
+        if (state.consentPopup && !state.consentPopup.closed) {
+          try {
+            state.consentPopup.location.replace(url);
+            state.consentPopup.focus();
+            state.consentPopupBlocked = false;
+            return true;
+          } catch {
+            // Fall through to open fresh popup window.
+          }
+        }
+        const win = window.open(url, 'colab_drive_consent', features);
+        if (win) {
+          state.consentPopup = win;
+          state.consentPopupBlocked = false;
+          try { win.focus(); } catch {}
+          return true;
+        }
+        state.consentPopupBlocked = true;
+        return false;
+      }
+
+      const blankWin = window.open('about:blank', 'colab_drive_consent', features);
+      if (blankWin) {
+        state.consentPopup = blankWin;
+        state.consentPopupBlocked = false;
+        try {
+          blankWin.document.title = '正在打开 Google Drive 授权...';
+          blankWin.document.body.style.cssText = 'margin:0;background:#0b0d12;color:#eef1f7;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;padding:24px;text-align:center;';
+          blankWin.document.body.textContent = '正在准备 Google Drive 授权页面，请稍候...';
+        } catch {
+          // Existing cross-origin window reused; will be navigated once auth_url arrives.
+        }
+        return true;
+      }
+      state.consentPopupBlocked = true;
+      return false;
+    }
+
+    function renderConsentModal(task) {
+      const statusBox = document.getElementById('dcStatusBox');
+      const statusDot = document.getElementById('dcStatusDot');
+      const statusText = document.getElementById('dcStatusText');
+      const blockedHint = document.getElementById('dcBlockedHint');
+      const openBtn = document.getElementById('btnOpenConsentPopup');
+      const copyBtn = document.getElementById('btnCopyConsentUrl');
+      const retryBtn = document.getElementById('btnRetryConsent');
+      const cancelBtn = document.getElementById('btnCancelConsent');
+      const hideBtn = document.getElementById('btnHideConsent');
+      const logBox = document.getElementById('dcLogBox');
+
+      const st = task?.status || 'running';
+      const authUrl = isSafeGoogleConsentUrl(task?.meta?.auth_url) ? task.meta.auth_url : state.consentAuthUrl;
+      if (authUrl) state.consentAuthUrl = authUrl;
+
+      statusBox.className = `consent-status ${st}`;
+      if (st === 'succeeded') {
+        statusDot.className = 'dot ready';
+        statusText.textContent = 'Google Drive 授权成功！以后所有 Drive 挂载都会自动静默完成。';
+        blockedHint.style.display = 'none';
+        openBtn.disabled = true;
+        copyBtn.disabled = true;
+        retryBtn.style.display = 'none';
+        cancelBtn.style.display = 'none';
+        hideBtn.textContent = '完成';
+      } else if (st === 'failed' || st === 'cancelled') {
+        statusDot.className = 'dot error';
+        statusText.textContent = st === 'cancelled'
+          ? '已取消 Google Drive 授权，本机回调端口已释放。'
+          : `授权未完成：${task?.error || '请展开下方日志查看详情'}`;
+        blockedHint.style.display = 'none';
+        openBtn.disabled = true;
+        copyBtn.disabled = !authUrl;
+        retryBtn.style.display = 'inline-flex';
+        cancelBtn.style.display = 'none';
+        hideBtn.textContent = '关闭';
+      } else {
+        statusDot.className = 'dot loading';
+        statusText.textContent = authUrl
+          ? '已获取授权链接，正在等待你在弹出的 Google 窗口中点击「允许」...'
+          : '正在启动本机回调服务并获取 Google 授权链接...';
+        blockedHint.style.display = (authUrl && state.consentPopupBlocked) ? 'flex' : 'none';
+        openBtn.disabled = !authUrl;
+        copyBtn.disabled = !authUrl;
+        retryBtn.style.display = 'none';
+        cancelBtn.style.display = 'inline-flex';
+        cancelBtn.disabled = false;
+        hideBtn.textContent = '后台等待';
+      }
+      logBox.textContent = (task?.logs || []).join('\n') || '等待输出...';
+    }
+
+    async function handleConsentTaskUpdate(task) {
+      if (!task) return;
+      const authUrl = isSafeGoogleConsentUrl(task?.meta?.auth_url) ? task.meta.auth_url : null;
+      if (authUrl && state.consentNavigatedUrl !== authUrl && task.status === 'running') {
+        state.consentNavigatedUrl = authUrl;
+        state.consentAuthUrl = authUrl;
+        openConsentPopupWindow(authUrl);
+      }
+
+      renderConsentModal(task);
+
+      if (task.status === 'succeeded') {
+        stopConsentPolling();
+        closeConsentPopupWindow();
+        showToast('Google Drive 授权成功，现在可以使用 Drive 缓存功能！');
+        await Promise.all([loadMachines(), loadUsage(), loadHealth(), loadDoctor(), loadOverview()]);
+        const dlg = document.getElementById('driveConsentDialog');
+        if (dlg.open) {
+          state.consentAutoCloseTimer = setTimeout(() => {
+            if (dlg.open) dlg.close();
+          }, 1800);
+        }
+      } else if (task.status === 'failed' || task.status === 'cancelled') {
+        stopConsentPolling();
+        closeConsentPopupWindow({ onlyIfBlank: true });
+      }
+    }
+
+    async function pollConsentTaskOnce() {
+      if (!state.consentTaskId) return;
+      try {
+        const t = await api(`/api/v1/tasks/${encodeURIComponent(state.consentTaskId)}`);
+        await handleConsentTaskUpdate(t);
+      } catch {
+        // Keep modal open; next poll tick will retry.
+      }
+    }
+
+    async function triggerDriveConsent() {
+      stopConsentPolling();
+      state.consentAuthUrl = null;
+      state.consentNavigatedUrl = null;
+      state.consentPopupBlocked = false;
+
+      const dlg = document.getElementById('driveConsentDialog');
+      renderConsentModal({ status: 'running', logs: ['正在向本地服务发起 Google Drive 授权请求...'], meta: {} });
+      if (!dlg.open) dlg.showModal();
+
+      // Open placeholder popup synchronously inside the click handler so browsers allow the popup.
+      openConsentPopupWindow(null);
+
+      try {
+        const t = await api('/api/v1/drive/consent', { method: 'POST' });
+        state.consentTaskId = t.id;
+        state.selectedTaskId = t.id;
+        await handleConsentTaskUpdate(t);
+        if (t.status === 'running') {
+          state.consentPollTimer = setInterval(pollConsentTaskOnce, 800);
+        }
+        await pollTasks();
+      } catch (e) {
+        closeConsentPopupWindow({ onlyIfBlank: true });
+        renderConsentModal({ status: 'failed', error: e.message, logs: [e.message], meta: {} });
+        showToast(e.message, 'err');
+      }
+    }
+
+    document.getElementById('btnOpenConsentPopup').addEventListener('click', () => {
+      if (!state.consentAuthUrl) return;
+      const opened = openConsentPopupWindow(state.consentAuthUrl);
+      document.getElementById('dcBlockedHint').style.display = opened ? 'none' : 'flex';
+      if (!opened) showToast('浏览器仍拦截弹窗，可点击「复制授权链接」到新标签页打开', 'err');
+    });
+
+    document.getElementById('btnCopyConsentUrl').addEventListener('click', async () => {
+      if (!state.consentAuthUrl) return;
+      try {
+        await navigator.clipboard.writeText(state.consentAuthUrl);
+        showToast('已复制 Google 授权链接，可粘贴到新标签页打开');
+      } catch {
+        showToast('无法自动复制，请展开下方日志手动复制链接', 'err');
+      }
+    });
+
+    document.getElementById('btnRetryConsent').addEventListener('click', () => triggerDriveConsent());
+
+    document.getElementById('btnCancelConsent').addEventListener('click', async () => {
+      const btn = document.getElementById('btnCancelConsent');
+      const taskId = state.consentTaskId;
+      stopConsentPolling();
+      closeConsentPopupWindow();
+      if (!taskId) {
+        document.getElementById('driveConsentDialog').close();
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
+        renderConsentModal({ ...res, status: 'cancelled' });
+        showToast('已取消 Google Drive 授权');
+        await pollTasks();
+      } catch (e) {
+        showToast(`取消失败：${e.message}`, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btnHideConsent').addEventListener('click', () => {
+      stopConsentPolling();
+      document.getElementById('driveConsentDialog').close();
+    });
+
+    document.getElementById('driveConsentDialog').addEventListener('close', () => {
+      stopConsentPolling();
+    });
+
+    function syncMachineUpLabel() {
+      const mount = document.getElementById('mMountDrive').checked;
+      document.getElementById('btnMachineUp').textContent = mount ? '启动并挂载 Drive' : '启动会话（不挂 Drive）';
+    }
+    document.getElementById('mMountDrive').addEventListener('change', e => {
+      e.target.dataset.userTouched = '1';
+      syncMachineUpLabel();
+    });
+
+    async function viewMachineLogs(session) {
+      try {
+        const res = await api(`/api/v1/machines/${encodeURIComponent(session)}/logs?lines=100`);
+        document.getElementById('activeTaskTitle').textContent = `远端服务日志：${session} (/content/server.log · ${nowClock()})`;
+        document.getElementById('taskLogBox').textContent = res.logs || '(空)';
+        showToast(`已拉取 ${session} 远端日志`);
+      } catch (e) {
+        showToast(`拉取远端日志失败：${e.message}`, 'err');
+      }
+    }
+
+    async function loadMachines() {
+      const box = document.getElementById('machinesList');
+      try {
+        const data = await api('/api/v1/machines');
+        renderTunnelSummary(data.tunnel);
+        box.replaceChildren();
+        if (!data.available) {
+          state.machines = [];
+          box.appendChild(el('div', 'muted', data.error || '无法查询 Colab 实例'));
+          return;
+        }
+        const sessions = data.sessions || [];
+        state.machines = sessions;
+        if (!sessions.length) {
+          box.appendChild(el('div', 'muted', '当前列表无活跃实例（实时费率请以右上角 CCU 查询结果为准）。'));
+          return;
+        }
+        sessions.forEach(s => {
+          const row = el('div');
+          row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--border);gap:8px;flex-wrap:wrap;';
+          const left = el('div');
+          const nameBtn = makeButton(s.name, 'link-btn', () => {
+            document.getElementById('mSession').value = s.name;
+            if (s.hardware) document.getElementById('mGpu').value = s.hardware;
+            showToast(`已选中会话 ${s.name} (${s.hardware || 'CPU'})`);
+          });
+          nameBtn.title = '点击填入左侧控制表单';
+          left.appendChild(nameBtn);
+          left.appendChild(document.createTextNode(' '));
+          left.appendChild(el('span', 'badge', s.hardware || 'CPU'));
+          left.appendChild(el('span', 'mono muted', s.endpoint || ''));
+
+          const right = el('div');
+          right.style.cssText = 'display:flex;gap:6px;';
+          right.appendChild(makeButton('建隧道', 'btn', () => quickTunnel(s.name)));
+          right.appendChild(makeButton('日志', 'btn', () => viewMachineLogs(s.name)));
+          right.appendChild(makeButton('关机', 'btn btn-danger', () => quickStop(s.name)));
+
+          row.append(left, right);
+          box.appendChild(row);
+        });
+      } catch (e) {
+        box.replaceChildren(el('div', 'err-inline', `查询活跃实例失败（${nowClock()}）：${e.message}`));
+      }
+    }
+
+    async function loadHealth() {
+      const dot = document.getElementById('runnerDot');
+      const txt = document.getElementById('runnerText');
+      const banner = document.getElementById('deployedBanner');
+      try {
+        const h = await api('/api/health');
+        state.health = h;
+        dot.className = `dot ${h.status || 'disconnected'}`;
+        if (h.status === 'ready') {
+          const cap = h.capability || 'image';
+          txt.textContent = `已就绪 · ${h.model_key || h.model} (${h.gpu || 'GPU'})`;
+          banner.textContent = `当前远端已就绪：${h.model_key || h.model} · 能力=${cap} · GPU=${h.gpu || '未知'} (${h.vram_gb || '?'}GB)${h.lora_path ? ' · 已挂载 LoRA' : ''}`;
+        } else if (h.status === 'loading') {
+          txt.textContent = `加载中 (${h.load_stage || 'loading'}) · ${h.model_key || h.model || ''}`;
+          banner.textContent = `模型正在云端加载中（${h.load_stage || 'loading'}）...`;
+        } else {
+          txt.textContent = '未连接远端推理服务';
+          banner.textContent = h.detail || '当前未连接远端模型（仍可浏览本地 outputs/ 历史）';
+        }
+        updatePlayCapNotice();
+      } catch (e) {
+        state.health = null;
+        dot.className = 'dot disconnected';
+        txt.textContent = '本地服务异常';
+        banner.textContent = `健康检查失败（${nowClock()}）：${e.message}`;
+        updatePlayCapNotice();
+      }
+    }
+
+    async function loadUsage() {
+      const usageEl = document.getElementById('usageText');
+      try {
+        const u = await api('/api/v1/usage');
+        const bal = u.balance_ccu != null ? `${Number(u.balance_ccu).toFixed(1)} CCU` : '已登录';
+        const rate = u.rate_ccu_per_hour != null ? ` · ${Number(u.rate_ccu_per_hour).toFixed(2)}/h` : '';
+        usageEl.textContent = `${bal}${rate}`;
+      } catch {
+        usageEl.textContent = 'CCU: 未安装/未登录';
+      }
+    }
+
+    function renderModelsTable() {
+      const tbody = document.getElementById('modelsTableBody');
+      tbody.replaceChildren();
+      const rows = state.models.filter(m => state.capFilter === 'all' || m.capability === state.capFilter);
+
+      rows.forEach(m => {
+        const tr = document.createElement('tr');
+
+        const tdInfo = document.createElement('td');
+        const titleDiv = el('div');
+        titleDiv.appendChild(el('strong', '', m.name));
+        titleDiv.appendChild(document.createTextNode(' '));
+        if (m.lora_path) {
+          const loraBadge = el('span', 'badge warn', 'LoRA');
+          loraBadge.title = String(m.lora_path);
+          titleDiv.appendChild(loraBadge);
+        }
+        if (m.supports_vision) titleDiv.appendChild(el('span', 'badge chat', '视觉'));
+        tdInfo.appendChild(titleDiv);
+        tdInfo.appendChild(el('div', 'mono muted', `${m.key} · ${m.repo_id}`));
+        if (m.notes) {
+          const noteDiv = el('div', 'muted', m.notes);
+          noteDiv.style.marginTop = '2px';
+          tdInfo.appendChild(noteDiv);
+        }
+
+        const tdCap = document.createElement('td');
+        tdCap.appendChild(el('span', `badge ${m.capability}`, m.capability));
+        const rtDiv = el('div', 'mono muted', m.runtime);
+        rtDiv.style.marginTop = '4px';
+        tdCap.appendChild(rtDiv);
+
+        const tdGpu = document.createElement('td');
+        tdGpu.appendChild(el('span', 'badge', m.recommended_gpu));
+        const specDiv = el('div', 'muted', `≥${m.min_vram_gb}GB 显存 · ~${m.disk_gb}GB`);
+        specDiv.style.marginTop = '4px';
+        tdGpu.appendChild(specDiv);
+
+        const tdCache = document.createElement('td');
+        const cached = state.driveCache[m.base_model_key || m.key];
+        if (cached) {
+          tdCache.appendChild(el('span', 'badge cached', `Drive 已缓存 (${cached.size_gb}GB)`));
+        } else {
+          tdCache.appendChild(el('span', 'muted', '未扫描/未缓存'));
+        }
+
+        const tdAct = el('td', 'actions-cell');
+        tdAct.appendChild(makeButton('0 CCU 下载到 Drive', 'btn', () => triggerDownload(m.key)));
+        tdAct.appendChild(makeButton('部署到 GPU', 'btn btn-primary', () => openDeployModal(m.key)));
+
+        tr.append(tdInfo, tdCap, tdGpu, tdCache, tdAct);
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderTasks(taskList, { fetchDetail = true } = {}) {
+      const bar = document.getElementById('tasksBar');
+      bar.replaceChildren();
+      if (!taskList.length) return;
+      if (!state.selectedTaskId || !taskList.some(t => t.id === state.selectedTaskId)) {
+        state.selectedTaskId = taskList[0].id;
+      }
+      taskList.slice(0, 8).forEach(t => {
+        const icon = t.status === 'running' ? '⏳' : t.status === 'succeeded' ? '✅' : t.status === 'cancelled' ? '🚫' : '❌';
+        const chip = makeButton(`${icon} ${t.title}`, `chip ${t.id === state.selectedTaskId ? 'active' : ''}`, () => selectTask(t.id));
+        bar.appendChild(chip);
+      });
+      if (fetchDetail && state.selectedTaskId) pollSelectedTask();
+    }
+
+    async function selectTask(id) {
+      state.selectedTaskId = id;
+      await pollTasks();
+    }
+
+    async function pollTasks() {
+      const statusEl = document.getElementById('taskPollStatus');
+      try {
+        const list = await api('/api/v1/tasks');
+        statusEl.textContent = '';
+        const prevRunning = state.runningTaskIds;
+        const nextRunning = new Set(list.filter(t => t.status === 'running').map(t => t.id));
+        const finishedNow = list.filter(t => prevRunning.has(t.id) && t.status !== 'running');
+        state.runningTaskIds = nextRunning;
+
+        renderTasks(list, { fetchDetail: false });
+        if (state.selectedTaskId) {
+          await pollSelectedTask();
+        }
+        if (finishedNow.length) {
+          const hadConsent = finishedNow.some(t => t.kind === 'drive_consent' && t.status === 'succeeded');
+          if (hadConsent) showToast('Google Drive 授权成功，现在可以使用 Drive 缓存功能！');
+          await Promise.all([loadMachines(), loadUsage(), loadHealth(), loadDoctor(), loadOverview()]);
+        }
+      } catch (e) {
+        statusEl.textContent = `任务列表刷新失败（${nowClock()}）：${e.message}（下方保留上次结果）`;
+      }
+    }
+
+    async function pollSelectedTask() {
+      if (!state.selectedTaskId) return;
+      const statusEl = document.getElementById('taskPollStatus');
+      try {
+        const t = await api(`/api/v1/tasks/${encodeURIComponent(state.selectedTaskId)}`);
+        statusEl.textContent = '';
+        document.getElementById('activeTaskTitle').textContent = `${t.title} · 状态: ${t.status} · 更新于 ${nowClock()}`;
+        document.getElementById('taskLogBox').textContent = (t.logs || []).join('\n') || '等待输出...';
+        if (t.status === 'succeeded' && t.kind === 'cache_scan' && t.result?.models) {
+          state.driveCache = {};
+          t.result.models.forEach(item => { if (item.ready) state.driveCache[item.key] = item; });
+          renderModelsTable();
+        }
+      } catch (e) {
+        statusEl.textContent = `任务日志刷新失败（${nowClock()}）：${e.message}（下方保留上次结果）`;
+      }
+    }
+
+    async function triggerDownload(key) {
+      try {
+        const t = await api(`/api/v1/models/${encodeURIComponent(key)}/download`, { method: 'POST', body: JSON.stringify({}) });
+        state.selectedTaskId = t.id;
+        showToast(t.already_running ? `下载任务 ${key} 已在运行中，已切换到日志` : `已启动 0 CCU 下载任务：${key}`);
+        await pollTasks();
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function openDeployModal(key) {
+      const m = state.models.find(x => x.key === key);
+      if (!m) return;
+      state.deployTargetKey = key;
+      document.getElementById('deployModalTitle').textContent = `部署模型：${m.name}`;
+
+      const gpuMachines = (state.machines || []).filter(s => s.hardware && s.hardware !== 'CPU');
+      const quickBar = document.getElementById('dpActiveSessions');
+      quickBar.replaceChildren();
+      if (gpuMachines.length) {
+        quickBar.appendChild(el('span', 'muted', '快速复用活跃 GPU：'));
+        gpuMachines.forEach(s => {
+          quickBar.appendChild(makeButton(`${s.name} (${s.hardware})`, 'chip', () => {
+            document.getElementById('dpSession').value = s.name;
+            document.getElementById('dpGpu').value = s.hardware;
+            updateDeployGuard();
+          }));
+        });
+        quickBar.style.display = 'flex';
+      } else {
+        quickBar.style.display = 'none';
+      }
+
+      const defaultGpu = state.overview?.defaults?.default_gpu || m.recommended_gpu;
+      const preferReusable = gpuMachines.find(s => s.hardware === defaultGpu) || gpuMachines[0];
+      document.getElementById('dpSession').value = preferReusable ? preferReusable.name : `cws-${m.key}`;
+      populateGpuSelect(document.getElementById('dpGpu'), false, preferReusable ? preferReusable.hardware : m.recommended_gpu);
+
+      const driveChk = document.getElementById('dpDriveCache');
+      const driveHint = document.getElementById('dpDriveHint');
+      if (!state.driveAuthorized) {
+        driveChk.checked = false;
+        driveHint.textContent = '提示：Google Drive 尚未完成授权，已自动取消勾选 Drive 缓存（将直连 HuggingFace 加载）。';
+        driveHint.style.display = 'block';
+      } else {
+        driveChk.checked = true;
+        driveHint.style.display = 'none';
+      }
+
+      document.getElementById('dpOffload').checked = false;
+      document.getElementById('dp4bit').checked = false;
+      document.getElementById('dpForceGpu').checked = false;
+      await updateDeployGuard();
+      document.getElementById('deployDialog').showModal();
+    }
+
+    async function updateDeployGuard() {
+      if (!state.deployTargetKey) return;
+      const gpu = document.getElementById('dpGpu').value;
+      const guardEl = document.getElementById('deployGuardMsg');
+      const forceWrap = document.getElementById('dpForceWrap');
+      try {
+        const g = await api(`/api/v1/models/${encodeURIComponent(state.deployTargetKey)}/gpu-check?gpu=${encodeURIComponent(gpu)}`);
+        guardEl.textContent = `[${g.level.toUpperCase()}] ${g.message}`;
+        guardEl.style.color = g.level === 'block' ? '#fca5a5' : g.level === 'warn' ? '#fcd34d' : '#86efac';
+        document.getElementById('dpOffload').checked = Boolean(g.suggest_cpu_offload);
+        document.getElementById('dp4bit').checked = Boolean(g.suggest_4bit);
+        forceWrap.style.display = g.level === 'block' ? 'flex' : 'none';
+        if (g.level !== 'block') document.getElementById('dpForceGpu').checked = false;
+      } catch (e) {
+        guardEl.textContent = e.message;
+        guardEl.style.color = '#fca5a5';
+        forceWrap.style.display = 'none';
+      }
+    }
+    document.getElementById('dpGpu').addEventListener('change', updateDeployGuard);
+    document.getElementById('btnCancelDeploy').addEventListener('click', () => document.getElementById('deployDialog').close());
+
+    document.getElementById('btnConfirmDeploy').addEventListener('click', async () => {
+      const key = state.deployTargetKey;
+      const body = {
+        session: document.getElementById('dpSession').value.trim() || null,
+        gpu: document.getElementById('dpGpu').value,
+        use_drive_cache: document.getElementById('dpDriveCache').checked,
+        cpu_offload: document.getElementById('dpOffload').checked,
+        load_in_4bit: document.getElementById('dp4bit').checked,
+        force_gpu: document.getElementById('dpForceGpu').checked,
+        start_tunnel: true,
+      };
+      document.getElementById('deployDialog').close();
+      try {
+        const t = await api(`/api/v1/models/${encodeURIComponent(key)}/deploy`, { method: 'POST', body: JSON.stringify(body) });
+        state.selectedTaskId = t.id;
+        showToast(t.already_running ? '已有相同部署任务正在运行，已切换到实时日志' : `已启动部署任务：${key} -> ${body.gpu}`);
+        await pollTasks();
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    // Add custom model
+    document.getElementById('btnOpenAddModel').addEventListener('click', () => document.getElementById('addModelDialog').showModal());
+    document.getElementById('btnCancelAddModel').addEventListener('click', () => document.getElementById('addModelDialog').close());
+    document.getElementById('btnSaveModel').addEventListener('click', async () => {
+      const payload = {
+        key: document.getElementById('amKey').value.trim(),
+        name: document.getElementById('amName').value.trim() || document.getElementById('amKey').value.trim(),
+        repo_id: document.getElementById('amRepo').value.trim(),
+        capability: document.getElementById('amCap').value,
+        runtime: document.getElementById('amRuntime').value,
+        recommended_gpu: document.getElementById('amGpu').value,
+        min_vram_gb: Number(document.getElementById('amVram').value || 16),
+        disk_gb: Number(document.getElementById('amDisk').value || 15),
+        notes: document.getElementById('amNotes').value.trim(),
+      };
+      try {
+        await api('/api/v1/models', { method: 'POST', body: JSON.stringify(payload) });
+        document.getElementById('addModelDialog').close();
+        showToast(`已保存模型 ${payload.key}`);
+        await loadOverview();
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    // Machine & tunnel controls
+    document.getElementById('btnMachineUp').addEventListener('click', async () => {
+      const session = document.getElementById('mSession').value.trim();
+      const gpu = document.getElementById('mGpu').value;
+      const mount_drive = document.getElementById('mMountDrive').checked;
+      if (!session) return showToast('请填写会话名称', 'err');
+      try {
+        const t = await api('/api/v1/machines/up', { method: 'POST', body: JSON.stringify({ session, gpu, mount_drive }) });
+        state.selectedTaskId = t.id;
+        showToast(t.already_running ? `会话 ${session} 正在启动中，已切换到日志` : `正在启动 ${session} (${gpu})`);
+        await pollTasks();
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    document.getElementById('btnMachineStop').addEventListener('click', () => quickStop(document.getElementById('mSession').value.trim()));
+    async function quickStop(session) {
+      if (!session || !confirm(`确定释放 Colab 会话 "${session}" 并核验停止计费？`)) return;
+      try {
+        const t = await api('/api/v1/machines/stop', { method: 'POST', body: JSON.stringify({ session }) });
+        state.selectedTaskId = t.id;
+        showToast(t.already_running ? `会话 ${session} 正在释放中，已切换到日志` : `正在释放会话 ${session} 并核算 CCU...`);
+        await pollTasks();
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    document.getElementById('btnTunnelStart').addEventListener('click', () => quickTunnel(document.getElementById('mSession').value.trim()));
+    async function quickTunnel(session) {
+      if (!session) return showToast('请先填写会话名称', 'err');
+      try {
+        await api('/api/v1/tunnel/start', { method: 'POST', body: JSON.stringify({ session }) });
+        showToast(`已建立隧道 -> ${session}`);
+        await Promise.all([loadOverview(), loadMachines(), loadHealth()]);
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    document.getElementById('btnTunnelStop').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/v1/tunnel/stop', { method: 'POST' });
+        if (!res.was_running && res.listening) {
+          showToast(`当前端口 ${res.local_port || 8000} 由外部进程监听（非本页面启动），请手动停止外部 make tunnel`, 'err');
+        } else {
+          showToast(res.was_running ? '已断开本地隧道' : '当前没有运行中的托管隧道');
+        }
+        await Promise.all([loadOverview(), loadMachines(), loadHealth()]);
+      } catch (e) { showToast(`断开隧道失败：${e.message}`, 'err'); }
+    });
+
+    document.getElementById('btnScanCache').addEventListener('click', async () => {
+      try {
+        const t = await api('/api/v1/models/cache-scan', { method: 'POST', body: JSON.stringify({ auto_start_cpu: true }) });
+        state.selectedTaskId = t.id;
+        showToast(t.already_running ? 'Drive 扫描任务已在运行中' : '正在扫描 Google Drive 缓存...');
+        await pollTasks();
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    document.getElementById('btnDoctor').addEventListener('click', async () => {
+      try {
+        const d = await loadDoctor();
+        if (!d) throw new Error('未能获取体检结果');
+        document.getElementById('activeTaskTitle').textContent = `本机环境体检结果（${nowClock()}）`;
+        document.getElementById('taskLogBox').textContent = JSON.stringify(d, null, 2);
+        showToast(d.ready ? '环境完全就绪！' : '检测到缺少依赖，请看上方提示条或下方体检日志', d.ready ? 'ok' : 'err');
+      } catch (e) {
+        showToast(`体检失败：${e.message}`, 'err');
+      }
+    });
+
+    // ── Playground: Image (pure DOM rendering, zero inline handlers) ──
+    function reuseImageParams(rec) {
+      if (!rec) return;
+      document.getElementById('imgPrompt').value = rec.prompt || '';
+      document.getElementById('imgNeg').value = rec.negative_prompt || '';
+      document.getElementById('imgW').value = rec.width || 1024;
+      document.getElementById('imgH').value = rec.height || 1024;
+      document.getElementById('imgSteps').value = rec.steps || 30;
+      document.getElementById('imgCfg').value = rec.guidance_scale ?? 4.0;
+      document.getElementById('imgSeed').value = rec.seed ?? '';
+    }
+
+    async function loadImageHistory() {
+      const box = document.getElementById('imageGallery');
+      const statusEl = document.getElementById('imageHistoryStatus');
+      try {
+        const items = await api('/api/history');
+        statusEl.className = 'muted';
+        statusEl.textContent = `图片历史共 ${items.length} 条 · 更新于 ${nowClock()}`;
+        state.imageRecords.clear();
+        box.replaceChildren();
+        if (!items.length) {
+          box.appendChild(el('div', 'muted', '暂无本地生图历史。'));
+          return;
+        }
+        items.slice().reverse().forEach(rec => {
+          state.imageRecords.set(rec.id, rec);
+          const card = el('div', 'media-card');
+          const img = document.createElement('img');
+          img.src = typeof rec.image_url === 'string' && rec.image_url.startsWith('/images/') ? rec.image_url : '';
+          img.loading = 'lazy';
+          img.alt = 'generated';
+
+          const body = el('div', 'media-body');
+          const promptDiv = el('div', 'media-prompt', rec.prompt || '');
+          promptDiv.title = rec.prompt || '';
+          const metaDiv = el(
+            'div',
+            'muted mono',
+            `${rec.width}×${rec.height} · steps=${rec.steps} · seed=${rec.seed ?? '-'} · ${rec.elapsed_sec ?? '-'}s`
+          );
+
+          const actions = el('div');
+          actions.style.cssText = 'display:flex;gap:6px;margin-top:4px;';
+          const dlLink = el('a', 'btn', '下载 PNG');
+          dlLink.href = img.src;
+          dlLink.download = `${rec.id || 'image'}.png`;
+          const reuseBtn = makeButton('复用参数', 'btn', () => reuseImageParams(state.imageRecords.get(rec.id)));
+          actions.append(dlLink, reuseBtn);
+
+          body.append(promptDiv, metaDiv, actions);
+          card.append(img, body);
+          box.appendChild(card);
+        });
+      } catch (e) {
+        statusEl.className = 'err-inline';
+        statusEl.textContent = `刷新图片历史失败（${nowClock()}）：${e.message}（保留上次结果）`;
+      }
+    }
+
+    document.getElementById('btnGenImage').addEventListener('click', async () => {
+      const btn = document.getElementById('btnGenImage');
+      const prompt = document.getElementById('imgPrompt').value.trim();
+      if (!prompt) return showToast('请输入提示词', 'err');
+      btn.disabled = true;
+      btn.textContent = '生成中...';
+      try {
+        const seedRaw = document.getElementById('imgSeed').value.trim();
+        await api('/api/generate', {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt,
+            negative_prompt: document.getElementById('imgNeg').value.trim(),
+            width: Number(document.getElementById('imgW').value),
+            height: Number(document.getElementById('imgH').value),
+            steps: Number(document.getElementById('imgSteps').value),
+            guidance_scale: Number(document.getElementById('imgCfg').value),
+            seed: seedRaw ? Number(seedRaw) : null,
+          }),
+        });
+        showToast('出图完成并已保存到本地 outputs/images/');
+        await loadImageHistory();
+      } catch (e) { showToast(e.message, 'err'); }
+      finally { btn.disabled = false; btn.textContent = '生成图片'; }
+    });
+
+    // ── Playground: Chat (pure DOM rendering) ──
+    function renderChat() {
+      const box = document.getElementById('chatMessages');
+      box.replaceChildren();
+      if (!state.chatMessages.length) {
+        const empty = el('div', 'muted', '部署 chat 模型后即可直接对话；多模态模型可附带图片提问。');
+        empty.style.cssText = 'text-align:center;padding:40px 0;';
+        box.appendChild(empty);
+        return;
+      }
+      state.chatMessages.forEach(m => {
+        const text = typeof m.content === 'string'
+          ? m.content
+          : (m.content || []).filter(p => p.type === 'text').map(p => p.text).join('\n') + ' [附图片]';
+        const roleClass = m.role === 'user' ? 'user' : 'assistant';
+        const bubble = el('div', `msg ${roleClass}`, text);
+        if (m.meta) bubble.appendChild(el('div', 'msg-meta', m.meta));
+        box.appendChild(bubble);
+      });
+      box.scrollTop = box.scrollHeight;
+    }
+
+    document.getElementById('btnClearChat').addEventListener('click', () => {
+      state.chatMessages = [];
+      state.conversationId = null;
+      renderChat();
+    });
+
+    async function sendChat() {
+      const btn = document.getElementById('btnSendChat');
+      const inputEl = document.getElementById('chatInput');
+      const text = inputEl.value.trim();
+      if (!text) return;
+      const fileEl = document.getElementById('chatImageFile');
+      let userContent = text;
+      if (fileEl.files && fileEl.files[0]) {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(r.result);
+          r.onerror = reject;
+          r.readAsDataURL(fileEl.files[0]);
+        });
+        userContent = [
+          { type: 'image_url', image_url: { url: dataUrl } },
+          { type: 'text', text },
+        ];
+        fileEl.value = '';
+      }
+
+      const sysPrompt = document.getElementById('chatSystem').value.trim();
+      const payloadMsgs = [];
+      if (sysPrompt) payloadMsgs.push({ role: 'system', content: sysPrompt });
+      state.chatMessages.forEach(m => payloadMsgs.push({ role: m.role, content: m.content }));
+      payloadMsgs.push({ role: 'user', content: userContent });
+
+      state.chatMessages.push({ role: 'user', content: userContent });
+      inputEl.value = '';
+      renderChat();
+
+      btn.disabled = true;
+      btn.textContent = '思考中...';
+      try {
+        const res = await api('/api/v1/use/chat', {
+          method: 'POST',
+          body: JSON.stringify({
+            messages: payloadMsgs,
+            conversation_id: state.conversationId,
+            temperature: Number(document.getElementById('chatTemp').value),
+            max_tokens: Number(document.getElementById('chatMaxTok').value),
+          }),
+        });
+        state.conversationId = res.conversation_id;
+        state.chatMessages.push({
+          role: 'assistant',
+          content: res.reply,
+          meta: `${res.model_key || res.model || ''} · ${res.elapsed_sec ?? '-'}s`,
+        });
+        renderChat();
+      } catch (e) {
+        state.chatMessages.pop();
+        inputEl.value = text;
+        renderChat();
+        showToast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '发送';
+      }
+    }
+    document.getElementById('btnSendChat').addEventListener('click', sendChat);
+    document.getElementById('chatInput').addEventListener('keydown', e => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') sendChat();
+    });
+
+    // ── Playground: Video (pure DOM rendering, XSS-proof) ──
+    async function loadVideoHistory() {
+      const box = document.getElementById('videoGallery');
+      const statusEl = document.getElementById('videoHistoryStatus');
+      try {
+        const items = await api('/api/v1/history/video');
+        statusEl.className = 'muted';
+        statusEl.textContent = `视频历史共 ${items.length} 条 · 更新于 ${nowClock()}`;
+        box.replaceChildren();
+        if (!items.length) {
+          box.appendChild(el('div', 'muted', '暂无本地视频历史。'));
+          return;
+        }
+        items.slice().reverse().forEach(rec => {
+          const card = el('div', 'media-card');
+          const video = document.createElement('video');
+          video.src = typeof rec.video_url === 'string' && rec.video_url.startsWith('/videos/') ? rec.video_url : '';
+          video.controls = true;
+          video.loop = true;
+          video.playsInline = true;
+
+          const body = el('div', 'media-body');
+          body.appendChild(el('div', 'media-prompt', rec.prompt || ''));
+          body.appendChild(
+            el(
+              'div',
+              'muted mono',
+              `${rec.width}×${rec.height} · ${rec.num_frames}f @ ${rec.fps}fps · ${rec.elapsed_sec ?? '-'}s`
+            )
+          );
+          const dlLink = el('a', 'btn', '下载 MP4');
+          dlLink.style.cssText = 'margin-top:4px;width:fit-content;';
+          dlLink.href = video.src;
+          dlLink.download = `${rec.id || 'video'}.mp4`;
+          body.appendChild(dlLink);
+
+          card.append(video, body);
+          box.appendChild(card);
+        });
+      } catch (e) {
+        statusEl.className = 'err-inline';
+        statusEl.textContent = `刷新视频历史失败（${nowClock()}）：${e.message}（保留上次结果）`;
+      }
+    }
+
+    document.getElementById('btnGenVideo').addEventListener('click', async () => {
+      const btn = document.getElementById('btnGenVideo');
+      const prompt = document.getElementById('vidPrompt').value.trim();
+      if (!prompt) return showToast('请输入视频提示词', 'err');
+      btn.disabled = true;
+      btn.textContent = '渲染中...';
+      try {
+        await api('/api/v1/use/video', {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt,
+            negative_prompt: document.getElementById('vidNeg').value.trim(),
+            width: Number(document.getElementById('vidW').value),
+            height: Number(document.getElementById('vidH').value),
+            num_frames: Number(document.getElementById('vidFrames').value),
+            fps: Number(document.getElementById('vidFps').value),
+            steps: Number(document.getElementById('vidSteps').value),
+            guidance_scale: Number(document.getElementById('vidCfg').value),
+          }),
+        });
+        showToast('视频已生成并保存到 outputs/videos/');
+        await loadVideoHistory();
+      } catch (e) { showToast(e.message, 'err'); }
+      finally { btn.disabled = false; btn.textContent = '生成视频'; }
+    });
+
+    // ── Training (pure DOM rendering) ──
+    function renderTrainJobs(jobs) {
+      const tbody = document.getElementById('trainJobsBody');
+      tbody.replaceChildren();
+      if (!jobs.length) {
+        const tr = document.createElement('tr');
+        const td = el('td', 'muted', '暂无训练任务。推荐通过 Codex 或终端执行左侧 cws train 命令提交。');
+        td.colSpan = 5;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      jobs.forEach(j => {
+        const live = j.live || {};
+        const progress = live.step != null
+          ? `step ${live.step}/${live.total_steps || '?'} · loss=${live.loss ?? '-'}`
+          : (live.stage || '-');
+        const tr = document.createElement('tr');
+
+        tr.appendChild(el('td', 'mono', j.job_id));
+
+        const tdModel = document.createElement('td');
+        tdModel.appendChild(el('span', 'badge', j.task_type));
+        tdModel.appendChild(el('span', 'mono', j.base_model_key));
+        tr.appendChild(tdModel);
+
+        tr.appendChild(el('td', 'mono', `${j.dataset} · ${j.gpu}`));
+
+        const tdStatus = document.createElement('td');
+        tdStatus.appendChild(el('strong', '', j.status));
+        tdStatus.appendChild(el('div', 'muted mono', progress));
+        tr.appendChild(tdStatus);
+
+        const tdAct = el('td', 'actions-cell');
+        tdAct.appendChild(makeButton('刷新状态', 'btn', () => pollTrainJob(j.job_id)));
+        tdAct.appendChild(makeButton('日志', 'btn', () => viewTrainLogs(j.job_id)));
+        tdAct.appendChild(makeButton('注册 LoRA', 'btn btn-ok', () => registerLora(j.job_id, j.base_model_key)));
+        tdAct.appendChild(makeButton('停止', 'btn btn-danger', () => stopTrainJob(j.job_id)));
+        tr.appendChild(tdAct);
+
+        tbody.appendChild(tr);
+      });
+    }
+
+    document.getElementById('btnStartTrain').addEventListener('click', async () => {
+      const ds = document.getElementById('trDataset').value.trim();
+      if (!ds) return showToast('请填写 Google Drive 中的数据集名称', 'err');
+      try {
+        const t = await api('/api/v1/train/start', {
+          method: 'POST',
+          body: JSON.stringify({
+            base_model_key: document.getElementById('trModel').value,
+            task_type: document.getElementById('trType').value,
+            dataset_name: ds,
+            gpu: document.getElementById('trGpu').value,
+            epochs: Number(document.getElementById('trEpochs').value),
+            lora_r: Number(document.getElementById('trLoraR').value),
+            batch_size: Number(document.getElementById('trBatch').value),
+          }),
+        });
+        state.selectedTaskId = t.id;
+        showToast(t.already_running ? '该训练任务已在启动中，已切换到日志' : '已提交训练启动任务，可在「模型准备」底部查看启动日志');
+        await pollTasks();
+      } catch (e) { showToast(e.message, 'err'); }
+    });
+
+    async function pollTrainJob(id) {
+      try {
+        await api(`/api/v1/train/jobs/${encodeURIComponent(id)}/status`);
+        await loadOverview();
+        showToast(`已刷新任务 ${id} 状态`);
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function viewTrainLogs(id) {
+      try {
+        const res = await api(`/api/v1/train/jobs/${encodeURIComponent(id)}/logs`);
+        document.getElementById('trainLogBox').textContent = res.logs || '(空)';
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function stopTrainJob(id) {
+      if (!confirm(`停止训练任务 ${id}？（不会自动关机，可手动释放会话）`)) return;
+      try {
+        await api(`/api/v1/train/jobs/${encodeURIComponent(id)}/stop`, { method: 'POST' });
+        showToast(`已停止训练任务 ${id}`);
+        await loadOverview();
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    async function registerLora(id, baseKey) {
+      const newKey = prompt('输入新模型 Key（将登记到 models.yaml）：', `${baseKey}-lora`);
+      if (!newKey) return;
+      try {
+        await api(`/api/v1/train/jobs/${encodeURIComponent(id)}/register-lora`, {
+          method: 'POST',
+          body: JSON.stringify({ new_model_key: newKey.trim() }),
+        });
+        showToast(`已注册 ${newKey}，现在可以在「模型准备」中部署测试！`);
+        await loadOverview();
+      } catch (e) { showToast(e.message, 'err'); }
+    }
+
+    document.getElementById('btnRefreshTrain').addEventListener('click', loadOverview);
+    document.getElementById('btnRefreshAll').addEventListener('click', refreshAll);
+
+    async function refreshAll() {
+      await Promise.allSettled([
+        loadOverview(),
+        loadMachines(),
+        loadHealth(),
+        loadUsage(),
+        loadDoctor(),
+        loadImageHistory(),
+        loadVideoHistory(),
+      ]);
+    }
+
+    refreshAll();
+    setInterval(() => { loadHealth(); pollTasks(); }, 3500);
+  </script>
+</body>
+</html>

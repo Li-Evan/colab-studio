@@ -1,0 +1,134 @@
+"""Cross-process file locking, unique-temp atomic writes, safe JSONL append/read, and secret redaction."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+
+SECRET_PATTERNS = (
+    re.compile(r"hf_[A-Za-z0-9]{8,}"),
+    re.compile(r"(HF_TOKEN\s*=\s*)([^\s'\"`]+)"),
+)
+
+
+def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Mask HuggingFace tokens and explicit secret strings before surfacing errors or logs."""
+    out = text
+    for secret in extra_secrets:
+        if secret and len(secret) >= 4:
+            out = out.replace(secret, "***REDACTED***")
+    out = SECRET_PATTERNS[0].sub("hf_***REDACTED***", out)
+    out = SECRET_PATTERNS[1].sub(r"\1***REDACTED***", out)
+    return out
+
+
+def lock_path_for(target: Path) -> Path:
+    return target.with_name(f".{target.name}.lock")
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive cross-process POSIX file lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
+    """Atomically write UTF-8 text using a unique temp file in the target directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write binary bytes using a unique temp file in the target directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def append_jsonl_safe(history_file: Path, line_json: str) -> None:
+    """Append one JSONL line under a cross-process lock, healing any prior SIGKILL half-line and truncating on failure."""
+    encoded = (line_json + "\n").encode("utf-8")
+    with file_lock(lock_path_for(history_file)):
+        history_file.parent.mkdir(parents=True, exist_ok=True)
+        # Heal any trailing line missing '\n':
+        # - Preserve a complete JSON object that only lacked a trailing newline (e.g. hand-edited/legacy file).
+        # - Truncate only genuinely incomplete/corrupted fragments left by a prior hard crash.
+        if history_file.exists():
+            raw = history_file.read_bytes()
+            if raw and not raw.endswith(b"\n"):
+                last_nl = raw.rfind(b"\n")
+                tail = raw[last_nl + 1 :]
+                tail_is_valid_record = False
+                try:
+                    parsed = json.loads(tail.decode("utf-8"))
+                    tail_is_valid_record = isinstance(parsed, dict)
+                except (UnicodeDecodeError, ValueError):
+                    tail_is_valid_record = False
+
+                if tail_is_valid_record:
+                    orig_size = len(raw)
+                    with history_file.open("ab") as sep_fh:
+                        try:
+                            sep_fh.write(b"\n")
+                            sep_fh.flush()
+                            os.fsync(sep_fh.fileno())
+                        except OSError:
+                            try:
+                                sep_fh.truncate(orig_size)
+                                sep_fh.flush()
+                            except OSError:
+                                pass
+                            raise
+                else:
+                    healed_size = last_nl + 1 if last_nl >= 0 else 0
+                    with history_file.open("r+b") as heal_fh:
+                        heal_fh.truncate(healed_size)
+                        heal_fh.flush()
+                        os.fsync(heal_fh.fileno())
+
+        prev_size = history_file.stat().st_size if history_file.exists() else 0
+        with history_file.open("ab") as fh:
+            try:
+                fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
+            except OSError:
+                try:
+                    fh.truncate(prev_size)
+                    fh.flush()
+                except OSError:
+                    pass
+                raise

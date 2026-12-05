@@ -1,0 +1,573 @@
+"""Unified FastAPI Local Control Plane powering both the Web GUI and legacy endpoints."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from colab_studio.colab_cli import ColabClient, ColabCLIError
+from colab_studio.config import GPU_CATALOG, GPU_ORDER, Settings, load_settings, validate_safe_identifier
+from colab_studio.inference import (
+    ChatRequest,
+    GenerateRequest,
+    InferenceService,
+    VideoGenerateRequest,
+    read_jsonl_records,
+)
+from colab_studio.jobs import LocalTaskManager
+from colab_studio.meter import BillingMeter
+from colab_studio.prepare import WorkstationManager, resolve_active_remote_url
+from colab_studio.registry import Capability, ModelRegistry, ModelSpec, evaluate_deploy_gpu
+from colab_studio.training import TrainingManager, TrainStartParams
+from colab_studio.tunnel import KeepaliveManager, TunnelManager
+
+
+def resolve_remote_url(remote_url: str | None) -> str:
+    if remote_url and remote_url.strip():
+        return remote_url.strip().rstrip("/")
+    env_url = os.getenv("REMOTE_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    remote_port = os.getenv("REMOTE_PORT", "8000").strip() or "8000"
+    return f"http://127.0.0.1:{remote_port}"
+
+
+def _opt_session(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    return validate_safe_identifier(value, "会话名称")
+
+
+class MachineUpRequest(BaseModel):
+    session: str = Field(..., min_length=1, max_length=64)
+    gpu: str = Field(default="L4")
+    mount_drive: bool = True
+    readonly_drive: bool = False
+
+    @field_validator("session")
+    @classmethod
+    def check_session(cls, value: str) -> str:
+        return validate_safe_identifier(value, "会话名称")
+
+
+class MachineStopRequest(BaseModel):
+    session: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("session")
+    @classmethod
+    def check_session(cls, value: str) -> str:
+        return validate_safe_identifier(value, "会话名称")
+
+
+class TunnelStartRequest(BaseModel):
+    session: str = Field(..., min_length=1, max_length=64)
+    local_port: int | None = Field(default=None, ge=1024, le=65535)
+    remote_port: int | None = Field(default=None, ge=1024, le=65535)
+    keepalive_interval: int | None = Field(default=None, ge=0, le=3600)
+
+    @field_validator("session")
+    @classmethod
+    def check_session(cls, value: str) -> str:
+        return validate_safe_identifier(value, "会话名称")
+
+
+class CacheScanRequest(BaseModel):
+    session: str | None = None
+    auto_start_cpu: bool = False
+
+    @field_validator("session")
+    @classmethod
+    def check_session(cls, value: str | None) -> str | None:
+        return _opt_session(value)
+
+
+class ModelDownloadRequest(BaseModel):
+    session: str | None = None
+    allow_gpu_download: bool = False
+    keep_prep_session: bool = False
+    revision: str = ""
+
+    @field_validator("session")
+    @classmethod
+    def check_session(cls, value: str | None) -> str | None:
+        return _opt_session(value)
+
+
+class ModelDeployRequest(BaseModel):
+    session: str | None = None
+    gpu: str | None = None
+    use_drive_cache: bool = True
+    cpu_offload: bool | None = None
+    load_in_4bit: bool = False
+    force_gpu: bool = False
+    start_tunnel: bool = True
+    local_port: int | None = Field(default=None, ge=1024, le=65535)
+
+    @field_validator("session")
+    @classmethod
+    def check_session(cls, value: str | None) -> str | None:
+        return _opt_session(value)
+
+
+class RegisterLoraRequest(BaseModel):
+    new_model_key: str = Field(..., min_length=1, max_length=64)
+    display_name: str | None = None
+    notes: str | None = None
+    overwrite: bool = False
+
+    @field_validator("new_model_key")
+    @classmethod
+    def check_key(cls, value: str) -> str:
+        return validate_safe_identifier(value, "新模型 key")
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    remote_url: str | None = None,
+    output_dir: Path | None = None,
+    models_file: Path | None = None,
+    state_dir: Path | None = None,
+    generate_timeout: float | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    colab_client: ColabClient | None = None,
+) -> FastAPI:
+    explicit_remote_override = bool(remote_url and remote_url.strip()) or bool(os.getenv("REMOTE_URL", "").strip())
+    if settings is not None:
+        cfg = settings
+        resolved_remote = remote_url.strip().rstrip("/") if (remote_url and remote_url.strip()) else cfg.effective_remote_url
+    else:
+        resolved_remote = resolve_remote_url(remote_url)
+        cfg = load_settings(
+            output_dir=output_dir,
+            models_file=models_file,
+            state_dir=state_dir,
+            remote_url=remote_url,
+            generate_timeout=generate_timeout,
+        )
+    cfg.ensure_local_dirs()
+
+    registry = ModelRegistry(cfg.models_file)
+    client_cli = colab_client or ColabClient(cfg)
+    meter = BillingMeter(cfg.state_dir)
+    tunnel_mgr = TunnelManager(cfg, client_cli)
+    keepalive_mgr = KeepaliveManager(cfg, client_cli)
+    workstation = WorkstationManager(cfg, registry, client_cli, meter, tunnel_mgr, keepalive=keepalive_mgr)
+    trainer = TrainingManager(cfg, registry, client_cli, workstation, keepalive=keepalive_mgr)
+    tasks = LocalTaskManager(secret_supplier=lambda: (cfg.hf_token,) if cfg.hf_token else ())
+    inference = InferenceService(
+        remote_url=resolved_remote,
+        output_dir=cfg.output_dir,
+        timeout=cfg.generate_timeout,
+        transport=transport,
+    )
+
+    def _dynamic_remote_override() -> str | None:
+        if transport is not None or explicit_remote_override:
+            return None
+        active = resolve_active_remote_url(cfg, tunnel_mgr, workstation.load_deployment_state())
+        return active if active != resolved_remote else None
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        async with inference.build_client() as http_client:
+            application.state.http = http_client
+            yield
+
+    application = FastAPI(title="Colab Studio Workstation", lifespan=lifespan)
+    application.state.settings = cfg
+    application.state.registry = registry
+    application.state.colab_client = client_cli
+    application.state.meter = meter
+    application.state.tunnel = tunnel_mgr
+    application.state.workstation = workstation
+    application.state.trainer = trainer
+    application.state.tasks = tasks
+    application.state.inference = inference
+
+    application.mount("/images", StaticFiles(directory=str(inference.images_dir)), name="images")
+    application.mount("/videos", StaticFiles(directory=str(inference.videos_dir)), name="videos")
+
+    @application.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(cfg.static_dir / "index.html")
+
+    # ── Legacy & Core Inference Endpoints (100% backward compatible) ──
+
+    @application.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return await inference.health(application.state.http, base_url_override=_dynamic_remote_override())
+
+    @application.get("/api/history")
+    async def get_image_history() -> list[dict[str, Any]]:
+        return read_jsonl_records(inference.image_history_file)
+
+    @application.post("/api/generate")
+    async def generate_image(req: GenerateRequest) -> dict[str, Any]:
+        return await inference.generate_image(
+            application.state.http, req, base_url_override=_dynamic_remote_override()
+        )
+
+    # ── Workstation v1 API: Overview, Diagnostics & Usage ──
+
+    @application.get("/api/v1/overview")
+    async def overview() -> dict[str, Any]:
+        gpu_list = [asdict(GPU_CATALOG[name]) for name in GPU_ORDER]
+        return {
+            "gpus": gpu_list,
+            "models": [m.model_dump() for m in registry.list()],
+            "deployment": workstation.load_deployment_state(),
+            "tunnel": tunnel_mgr.status(),
+            "meter_active": meter.active_sessions(),
+            "train_jobs": trainer.list_jobs(),
+            "tasks": tasks.list(),
+            "defaults": {
+                "default_session": cfg.default_session,
+                "prep_session": cfg.prep_session,
+                "default_gpu": cfg.default_gpu,
+                "remote_port": cfg.remote_port,
+                "drive_studio_dir": cfg.drive_studio_dir,
+            },
+        }
+
+    @application.get("/api/v1/doctor")
+    async def doctor() -> dict[str, Any]:
+        return await asyncio.to_thread(client_cli.doctor)
+
+    @application.post("/api/v1/drive/consent")
+    async def drive_consent() -> dict[str, Any]:
+        task = tasks.submit_managed(
+            "drive_consent",
+            "一次性授权 Google Drive (colab-ext)",
+            lambda handle: client_cli.drive_consent(
+                log=handle.log,
+                open_browser=False,
+                on_consent_url=lambda url: handle.set_meta(auth_url=url),
+                cancel_event=handle.cancel_event,
+            ),
+            dedupe_key="drive_consent",
+            cancellable=True,
+        )
+        ready = await asyncio.to_thread(tasks.wait_for_meta, task["id"], "auth_url", 4.0)
+        if task.get("already_running"):
+            ready["already_running"] = True
+        return ready
+
+    @application.get("/api/v1/usage")
+    async def usage() -> dict[str, Any]:
+        try:
+            info = await asyncio.to_thread(client_cli.usage)
+            return info.to_dict()
+        except ColabCLIError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # ── Machine & Tunnel Lifecycle ──
+
+    @application.get("/api/v1/machines")
+    async def list_machines() -> dict[str, Any]:
+        try:
+            sessions = await asyncio.to_thread(client_cli.sessions)
+        except ColabCLIError as exc:
+            return {
+                "available": False,
+                "error": str(exc),
+                "sessions": [],
+                "meter_active": meter.active_sessions(),
+                "tunnel": tunnel_mgr.status(),
+            }
+        return {
+            "available": True,
+            "sessions": [s.to_dict() for s in sessions],
+            "meter_active": meter.active_sessions(),
+            "tunnel": tunnel_mgr.status(),
+        }
+
+    @application.post("/api/v1/machines/up")
+    async def machine_up(req: MachineUpRequest) -> dict[str, Any]:
+        return tasks.submit(
+            "machine_up",
+            f"启动会话 {req.session} ({req.gpu.upper()})",
+            lambda log: workstation.start_machine(
+                session=req.session,
+                gpu=req.gpu,
+                mount_drive=req.mount_drive,
+                readonly_drive=req.readonly_drive,
+                log=log,
+            ),
+            dedupe_key=f"machine_up:{req.session}",
+        )
+
+    @application.post("/api/v1/machines/stop")
+    async def machine_stop(req: MachineStopRequest) -> dict[str, Any]:
+        return tasks.submit(
+            "machine_stop",
+            f"停止并核验释放会话 {req.session}",
+            lambda log: workstation.stop_machine(session=req.session, log=log),
+            dedupe_key=f"machine_stop:{req.session}",
+        )
+
+    @application.get("/api/v1/machines/{session}/logs")
+    async def machine_logs(session: str, lines: int = Query(default=80, ge=1, le=500)) -> dict[str, Any]:
+        try:
+            clean_session = validate_safe_identifier(session, "会话名称")
+            content = await asyncio.to_thread(client_cli.tail_remote_log, clean_session, "/content/server.log", lines)
+            return {"session": clean_session, "logs": content}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ColabCLIError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @application.get("/api/v1/tunnel/status")
+    async def tunnel_status() -> dict[str, Any]:
+        return tunnel_mgr.status()
+
+    @application.post("/api/v1/tunnel/start")
+    async def tunnel_start(req: TunnelStartRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                tunnel_mgr.start,
+                req.session,
+                local_port=req.local_port,
+                remote_port=req.remote_port,
+                keepalive_interval=req.keepalive_interval,
+            )
+        except (ColabCLIError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/v1/tunnel/stop")
+    async def tunnel_stop() -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(tunnel_mgr.stop)
+        except ColabCLIError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        st = tunnel_mgr.status()
+        return {**res, "listening": bool(st.get("listening")), "local_port": st.get("local_port")}
+
+    # ── Model Registry & Stage 2 Preparation ──
+
+    @application.get("/api/v1/models")
+    async def list_models(capability: Capability | None = None) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in registry.list(capability=capability)]
+
+    @application.post("/api/v1/models")
+    async def upsert_model(spec: ModelSpec) -> dict[str, Any]:
+        saved = registry.upsert(spec)
+        return saved.model_dump()
+
+    @application.delete("/api/v1/models/{key}")
+    async def delete_model(key: str) -> dict[str, Any]:
+        if not registry.remove(key):
+            raise HTTPException(status_code=404, detail=f"未找到模型 '{key}'")
+        return {"deleted": True, "key": key}
+
+    @application.get("/api/v1/models/{key}/gpu-check")
+    async def check_model_gpu(key: str, gpu: str) -> dict[str, Any]:
+        try:
+            spec = registry.get(key)
+            return evaluate_deploy_gpu(spec, gpu).model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/v1/models/cache-scan")
+    async def scan_cache(req: CacheScanRequest) -> dict[str, Any]:
+        return tasks.submit(
+            "cache_scan",
+            "扫描 Google Drive 模型与数据集缓存",
+            lambda log: workstation.scan_drive_cache(
+                session=req.session,
+                auto_start_cpu=req.auto_start_cpu,
+                log=log,
+            ),
+            dedupe_key="cache_scan",
+        )
+
+    @application.post("/api/v1/models/{key}/download")
+    async def download_model(key: str, req: ModelDownloadRequest) -> dict[str, Any]:
+        try:
+            spec = registry.get(key)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return tasks.submit(
+            "model_download",
+            f"0 CCU 下载模型 {spec.key} 到 Google Drive",
+            lambda log: workstation.download_model(
+                spec.key,
+                session=req.session,
+                allow_gpu_download=req.allow_gpu_download,
+                keep_prep_session=req.keep_prep_session,
+                revision=req.revision,
+                log=log,
+            ),
+            dedupe_key=f"model_download:{spec.key}",
+        )
+
+    @application.post("/api/v1/models/{key}/deploy")
+    async def deploy_model(key: str, req: ModelDeployRequest) -> dict[str, Any]:
+        try:
+            spec = registry.get(key)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        target_gpu = (req.gpu or spec.recommended_gpu).upper()
+        return tasks.submit(
+            "model_deploy",
+            f"部署模型 {spec.key} 到 {target_gpu}",
+            lambda log: workstation.deploy_model(
+                spec.key,
+                session=req.session,
+                gpu=target_gpu,
+                use_drive_cache=req.use_drive_cache,
+                cpu_offload=req.cpu_offload,
+                load_in_4bit=req.load_in_4bit,
+                force_gpu=req.force_gpu,
+                start_tunnel=req.start_tunnel,
+                local_port=req.local_port,
+                log=log,
+            ),
+            dedupe_key=f"model_deploy:{req.session or spec.key}",
+        )
+
+    # ── Stage 3a: Unified Playground (Chat / Image / Video) ──
+
+    @application.post("/api/v1/use/chat")
+    async def use_chat(req: ChatRequest) -> dict[str, Any]:
+        return await inference.chat(application.state.http, req, base_url_override=_dynamic_remote_override())
+
+    @application.get("/api/v1/history/chat")
+    async def get_chat_history() -> list[dict[str, Any]]:
+        return read_jsonl_records(inference.chat_history_file)
+
+    @application.post("/api/v1/use/image")
+    async def use_image(req: GenerateRequest) -> dict[str, Any]:
+        return await inference.generate_image(
+            application.state.http, req, base_url_override=_dynamic_remote_override()
+        )
+
+    @application.post("/api/v1/use/video")
+    async def use_video(req: VideoGenerateRequest) -> dict[str, Any]:
+        return await inference.generate_video(
+            application.state.http, req, base_url_override=_dynamic_remote_override()
+        )
+
+    @application.get("/api/v1/history/video")
+    async def get_video_history() -> list[dict[str, Any]]:
+        return read_jsonl_records(inference.video_history_file)
+
+    # ── Stage 3b: LoRA Training ──
+
+    @application.get("/api/v1/train/jobs")
+    async def list_train_jobs() -> list[dict[str, Any]]:
+        return trainer.list_jobs()
+
+    @application.post("/api/v1/train/start")
+    async def start_train_job(req: TrainStartParams) -> dict[str, Any]:
+        try:
+            registry.get(req.base_model_key)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return tasks.submit(
+            "train_start",
+            f"启动训练 {req.base_model_key} ({req.task_type})",
+            lambda log: trainer.start_training(
+                base_model_key=req.base_model_key,
+                dataset_name=req.dataset_name,
+                task_type=req.task_type,
+                session=req.session,
+                gpu=req.gpu,
+                job_id=req.job_id,
+                epochs=req.epochs,
+                learning_rate=req.learning_rate,
+                batch_size=req.batch_size,
+                grad_accum=req.grad_accum,
+                lora_r=req.lora_r,
+                lora_alpha=req.lora_alpha,
+                max_seq_len=req.max_seq_len,
+                max_train_steps=req.max_train_steps,
+                use_4bit=req.use_4bit,
+                save_steps=req.save_steps,
+                resolution=req.resolution,
+                trigger_word=req.trigger_word,
+                force_gpu=req.force_gpu,
+                log=log,
+            ),
+            dedupe_key=f"train_start:{req.base_model_key}:{req.dataset_name}",
+        )
+
+    @application.get("/api/v1/train/jobs/{job_id}/status")
+    async def train_job_status(job_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(trainer.poll_status, job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ColabCLIError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @application.get("/api/v1/train/jobs/{job_id}/logs")
+    async def train_job_logs(job_id: str, lines: int = Query(default=80, ge=1, le=500)) -> dict[str, Any]:
+        try:
+            content = await asyncio.to_thread(trainer.tail_logs, job_id, lines)
+            return {"job_id": job_id, "logs": content}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ColabCLIError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @application.post("/api/v1/train/jobs/{job_id}/stop")
+    async def train_job_stop(job_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(trainer.stop_training, job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ColabCLIError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @application.post("/api/v1/train/jobs/{job_id}/register-lora")
+    async def register_lora(job_id: str, req: RegisterLoraRequest) -> dict[str, Any]:
+        try:
+            spec = trainer.register_lora(
+                job_id=job_id,
+                new_model_key=req.new_model_key,
+                display_name=req.display_name,
+                notes=req.notes,
+                overwrite=req.overwrite,
+            )
+            return spec.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, ColabCLIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ── Background Task Logs ──
+
+    @application.get("/api/v1/tasks")
+    async def list_tasks() -> list[dict[str, Any]]:
+        return tasks.list()
+
+    @application.get("/api/v1/tasks/{task_id}")
+    async def get_task(task_id: str) -> dict[str, Any]:
+        try:
+            return tasks.get(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @application.post("/api/v1/tasks/{task_id}/cancel")
+    async def cancel_task(task_id: str) -> dict[str, Any]:
+        try:
+            return tasks.cancel(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return application

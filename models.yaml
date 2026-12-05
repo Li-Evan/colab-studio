@@ -1,0 +1,165 @@
+# Colab Ultra Workstation 模型注册表
+# 可手动编辑，也可以通过 `cws model add` / Web 页面动态添加；
+# 训练完成的 LoRA 也可以通过 `cws train register-lora` 自动登记到这里。
+
+version: 1
+models:
+  - key: pony-v7
+    name: Pony V7 Base (AuraFlow)
+    capability: image
+    repo_id: purplesmartai/pony-v7-base
+    runtime: diffusers_auraflow
+    recommended_gpu: L4
+    min_vram_gb: 16.0
+    disk_gb: 14.0
+    supports_vision: false
+    supports_lora_training: false
+    default_params:
+      width: 1024
+      height: 1024
+      steps: 30
+      guidance_scale: 4.0
+    notes: 原有内置默认生图模型，L4 显卡全显存常驻，单张约 8-12 秒。
+
+  - key: flux-schnell
+    name: FLUX.1-schnell
+    capability: image
+    repo_id: black-forest-labs/FLUX.1-schnell
+    runtime: diffusers_flux
+    recommended_gpu: L4
+    min_vram_gb: 20.0
+    disk_gb: 24.0
+    supports_vision: false
+    supports_lora_training: false
+    cpu_offload_gpus:
+      - L4
+    default_params:
+      width: 1024
+      height: 1024
+      steps: 4
+      guidance_scale: 0.0
+    notes: 4 步极速出图；L4 部署时自动开启 cpu_offload，G4 可全显存常驻。
+
+  - key: sdxl-base
+    name: Stable Diffusion XL Base 1.0
+    capability: image
+    repo_id: stabilityai/stable-diffusion-xl-base-1.0
+    runtime: diffusers_sdxl
+    recommended_gpu: L4
+    min_vram_gb: 12.0
+    disk_gb: 13.0
+    supports_vision: false
+    supports_lora_training: true
+    default_params:
+      width: 1024
+      height: 1024
+      steps: 28
+      guidance_scale: 7.0
+    notes: 经典 SDXL 底座，支持通过 `cws train start --type image_lora` 训练并挂载自定义 LoRA。
+
+  - key: qwen2.5-7b
+    name: Qwen2.5-7B-Instruct
+    capability: chat
+    repo_id: Qwen/Qwen2.5-7B-Instruct
+    runtime: transformers
+    recommended_gpu: L4
+    min_vram_gb: 16.0
+    disk_gb: 15.0
+    supports_vision: false
+    supports_lora_training: true
+    default_params:
+      max_tokens: 1024
+      temperature: 0.7
+      top_p: 0.9
+    notes: 轻量中文/英文对话与 QLoRA 微调主力，L4 性价比极高。
+
+  - key: qwen2.5-vl-7b
+    name: Qwen2.5-VL-7B-Instruct
+    capability: chat
+    repo_id: Qwen/Qwen2.5-VL-7B-Instruct
+    runtime: transformers
+    recommended_gpu: L4
+    min_vram_gb: 18.0
+    disk_gb: 16.5
+    supports_vision: true
+    supports_lora_training: false
+    default_params:
+      max_tokens: 1024
+      temperature: 0.6
+      top_p: 0.9
+    notes: 多模态图文理解模型，支持在对话中附带图片提问（当前仅推理，暂未接入 VLM LoRA 训练）。
+
+  - key: qwen2.5-32b
+    name: Qwen2.5-32B-Instruct (vLLM)
+    capability: chat
+    repo_id: Qwen/Qwen2.5-32B-Instruct
+    runtime: vllm
+    recommended_gpu: G4
+    min_vram_gb: 68.0
+    disk_gb: 65.0
+    supports_vision: false
+    supports_lora_training: true
+    default_params:
+      max_tokens: 2048
+      temperature: 0.7
+      top_p: 0.9
+    notes: 32B 满血 BF16 推理，推荐 G4 (96GB) 搭配 vLLM 引擎；下载请务必先用免费 CPU 机落 Drive。
+
+  - key: wan2.1-t2v-1.3b
+    name: Wan2.1 T2V 1.3B
+    capability: video
+    repo_id: Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+    runtime: diffusers_wan
+    recommended_gpu: L4
+    min_vram_gb: 18.0
+    disk_gb: 12.0
+    supports_vision: false
+    supports_lora_training: false
+    cpu_offload_gpus:
+      - L4
+    default_params:
+      width: 832
+      height: 480
+      num_frames: 49
+      fps: 16
+      steps: 30
+      guidance_scale: 5.0
+    notes: 轻量文生视频模型，L4 即可运行（默认开启 cpu_offload），适合快速验证提示词与分镜。
+
+  - key: ltx-video
+    name: LTX-Video 0.9.5
+    capability: video
+    repo_id: Lightricks/LTX-Video
+    runtime: diffusers_ltx
+    recommended_gpu: L4
+    min_vram_gb: 18.0
+    disk_gb: 15.0
+    supports_vision: false
+    supports_lora_training: false
+    default_params:
+      width: 768
+      height: 512
+      num_frames: 49
+      fps: 24
+      steps: 30
+      guidance_scale: 3.0
+    notes: 高速文生视频模型，适合 L4 / A100 / G4。
+
+  - key: wan2.1-t2v-14b
+    name: Wan2.1 T2V 14B
+    capability: video
+    repo_id: Wan-AI/Wan2.1-T2V-14B-Diffusers
+    runtime: diffusers_wan
+    recommended_gpu: G4
+    min_vram_gb: 48.0
+    disk_gb: 35.0
+    supports_vision: false
+    supports_lora_training: false
+    default_params:
+      width: 832
+      height: 480
+      num_frames: 81
+      fps: 16
+      steps: 35
+      guidance_scale: 5.0
+    notes: 14B 高画质文生视频，推荐 G4 (96GB) 全显存常驻。
