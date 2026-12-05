@@ -5,17 +5,19 @@ from __future__ import annotations
 import inspect
 import json
 import tempfile
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from colab_studio.colab_cli import ColabClient, ColabCLIError
+from colab_studio.colab_cli import ColabClient, ColabCLIError, TaskCancelledError
 from colab_studio.config import Settings, normalize_gpu, validate_safe_identifier
+from colab_studio.drive_cache import DriveCacheStore, match_cached_model_entry, scan_drive_via_api
 from colab_studio.locking import atomic_write_text, file_lock, redact_secrets
 from colab_studio.meter import BillingMeter
 from colab_studio.registry import (
@@ -183,6 +185,7 @@ HF_TOKEN="$HF_TOKEN_VAL" \
   </dev/null >"$LOG_FILE" 2>&1 &
 NEW_PID=$!
 echo "$NEW_PID" > "$PID_FILE"
+echo "$INSTANCE_ID" > /content/server.instance_id
 
 python3 - "$NEW_PID" "$LOG_FILE" "$INSTANCE_ID" "$SERVER_PORT" <<'PYEOF'
 import json, os, subprocess, sys, time, urllib.error, urllib.request
@@ -232,6 +235,53 @@ sys.stderr.write("等待新启动的远端 /health 就绪超时（15 秒），�
 dump_log()
 sys.exit(1)
 PYEOF
+"""
+
+STOP_RUNNER_BY_INSTANCE_BASH = r"""
+set -euo pipefail
+TARGET_ID="$1"
+PREV_ID="${2:-}"
+PID_FILE="/content/server.pid"
+ID_FILE="/content/server.instance_id"
+if [[ -f "$ID_FILE" && "$(cat "$ID_FILE" 2>/dev/null || true)" == "$TARGET_ID" ]]; then
+  if [[ -f "$PID_FILE" ]]; then
+    PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
+      if ps -p "$PID" -o args= 2>/dev/null | grep -Eq 'uvicorn (runner|server):app'; then
+        kill "$PID" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+          kill -0 "$PID" 2>/dev/null || break
+          sleep 0.3
+        done
+        if kill -0 "$PID" 2>/dev/null; then
+          kill -9 "$PID" 2>/dev/null || true
+          sleep 0.3
+        fi
+        if kill -0 "$PID" 2>/dev/null; then
+          echo "ERROR: runner PID $PID still alive after SIGKILL" >&2
+          exit 1
+        fi
+      fi
+    fi
+    rm -f "$PID_FILE"
+  fi
+  rm -f "$ID_FILE"
+fi
+if [[ -n "$PREV_ID" ]]; then
+  PREV_ALIVE=0
+  if [[ -f "$PID_FILE" ]]; then
+    CUR_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    CUR_ID="$(cat "$ID_FILE" 2>/dev/null || true)"
+    if [[ -n "$CUR_PID" ]] && kill -0 "$CUR_PID" 2>/dev/null; then
+      if ps -p "$CUR_PID" -o args= 2>/dev/null | grep -Eq 'uvicorn (runner|server):app'; then
+        if [[ -z "$CUR_ID" || "$CUR_ID" == "$PREV_ID" ]]; then
+          PREV_ALIVE=1
+        fi
+      fi
+    fi
+  fi
+  echo "PREV_RUNNER_ALIVE=$PREV_ALIVE"
+fi
 """
 
 
@@ -517,6 +567,7 @@ class WorkstationManager:
         self.tunnel = tunnel
         self.keepalive = keepalive or KeepaliveManager(settings, client)
         self.leases = SessionLeaseStore(settings.state_dir)
+        self.drive_cache = DriveCacheStore(settings.state_dir)
         self._health_verifier = health_verifier
         self.deployment_file = settings.state_dir / "deployment.json"
         self._deploy_lock = settings.state_dir / ".deployment.json.lock"
@@ -540,7 +591,13 @@ class WorkstationManager:
                 return None
             return data if isinstance(data, dict) else None
 
-    def clear_deployment_if_session(self, session: str, endpoint: str = "") -> None:
+    def clear_deployment_if_session(
+        self,
+        session: str,
+        endpoint: str = "",
+        *,
+        expected_instance_ids: Sequence[str] = (),
+    ) -> None:
         with file_lock(self._deploy_lock):
             if not self.deployment_file.exists():
                 return
@@ -550,22 +607,55 @@ class WorkstationManager:
                 return
             if isinstance(data, dict) and data.get("session") == session:
                 dep_ep = str(data.get("endpoint", ""))
-                if not endpoint or not dep_ep or dep_ep == endpoint:
-                    self.deployment_file.unlink(missing_ok=True)
+                if endpoint and dep_ep and dep_ep != endpoint:
+                    return
+                if expected_instance_ids:
+                    cur_inst = str(data.get("instance_id") or "")
+                    if cur_inst and cur_inst not in expected_instance_ids:
+                        return
+                self.deployment_file.unlink(missing_ok=True)
 
-    def _ensure_remote_runtime_dir(self, session: str) -> None:
+    def drive_scope_root(self) -> str:
+        return f"MyDrive/{self.settings.drive_root_name}"
+
+    def current_drive_account_fingerprint(self, *, force_refresh: bool = False) -> str | None:
+        fn = getattr(self.client, "drive_account_fingerprint", None)
+        if not callable(fn):
+            return None
+        if force_refresh and _accepts_kwarg(fn, "force_refresh"):
+            return str(fn(force_refresh=True) or "")
+        return str(fn() or "")
+
+    def load_scoped_drive_cache(self) -> dict[str, Any]:
+        return self.drive_cache.load(
+            expected_drive_root=self.drive_scope_root(),
+            expected_account_fingerprint=self.current_drive_account_fingerprint(),
+        )
+
+    def _check_cancelled(self, cancel_event: threading.Event | None, message: str = "任务已取消") -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError(message)
+
+    def _ensure_remote_runtime_dir(self, session: str, *, cancel_event: threading.Event | None = None) -> None:
+        self._check_cancelled(cancel_event, "任务已取消")
         work_root = self.settings.remote_work_root
+        kwargs: dict[str, Any] = {"timeout": 30}
+        if cancel_event is not None and _accepts_kwarg(self.client.exec_python, "cancel_event"):
+            kwargs["cancel_event"] = cancel_event
         self.client.exec_python(
             session,
             f"import pathlib\nfor sub in ('runtime', 'models', 'jobs', 'loras'):\n    pathlib.Path({work_root!r}, sub).mkdir(parents=True, exist_ok=True)\n",
-            timeout=30,
+            **kwargs,
         )
 
-    def _upload_helper(self, session: str, filename: str) -> str:
-        self._ensure_remote_runtime_dir(session)
+    def _upload_helper(self, session: str, filename: str, *, cancel_event: threading.Event | None = None) -> str:
+        self._ensure_remote_runtime_dir(session, cancel_event=cancel_event)
         local_file = self.settings.remote_dir / filename
         remote_file = f"{self.settings.remote_runtime_dir}/{filename}"
-        self.client.upload(session, local_file, remote_file)
+        kwargs: dict[str, Any] = {}
+        if cancel_event is not None and _accepts_kwarg(self.client.upload, "cancel_event"):
+            kwargs["cancel_event"] = cancel_event
+        self.client.upload(session, local_file, remote_file, **kwargs)
         return remote_file
 
     def upload_hf_token_file(self, session: str) -> str:
@@ -605,8 +695,11 @@ class WorkstationManager:
         wait_ready: bool = True,
         ready_timeout_sec: float = 600.0,
         poll_interval_sec: float = 0.5,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Verify forwarded tunnel reaches OUR runner instance and reaches `ready` (failing immediately on `error`)."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("已取消部署任务")
         if self._health_verifier is not None:
             res = self._health_verifier(local_port, expected_instance_id)
             data = res if isinstance(res, dict) else {"status": "ready", "instance_id": expected_instance_id}
@@ -622,6 +715,8 @@ class WorkstationManager:
         last_err = "no response"
 
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("已取消部署任务")
             try:
                 resp = httpx.get(url, timeout=3.0)
                 if resp.status_code == 200:
@@ -662,8 +757,10 @@ class WorkstationManager:
         expected_instance_id: str,
         *,
         ready_timeout_sec: float = 600.0,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Wait directly on the Colab VM for our runner instance to reach `ready` when `--no-tunnel` is used."""
+        self._check_cancelled(cancel_event, "已取消部署任务")
         if self._health_verifier is not None:
             res = self._health_verifier(remote_port, expected_instance_id)
             data = res if isinstance(res, dict) else {"status": "ready", "instance_id": expected_instance_id}
@@ -674,11 +771,14 @@ class WorkstationManager:
                 raise ColabCLIError(f"远端模型未就绪（status={status!r}）")
             return data
 
+        ssh_kwargs: dict[str, Any] = {"timeout": max(30.0, float(ready_timeout_sec) + 30.0)}
+        if cancel_event is not None and _accepts_kwarg(self.client.ssh_run, "cancel_event"):
+            ssh_kwargs["cancel_event"] = cancel_event
         proc = self.client.ssh_run(
             session,
             WAIT_RUNNER_READY_BASH,
             args=(expected_instance_id, str(remote_port), str(max(5.0, float(ready_timeout_sec)))),
-            timeout=max(30.0, float(ready_timeout_sec) + 30.0),
+            **ssh_kwargs,
         )
         data = extract_cws_json((proc.stdout or "") + "\n" + (proc.stderr or ""))
         if data.get("instance_id") != expected_instance_id:
@@ -692,12 +792,46 @@ class WorkstationManager:
             raise ColabCLIError(f"远端模型加载失败：{data.get('error') or data}")
         raise ColabCLIError(f"远端直连校验未达到 ready 状态（status={status!r}）")
 
+    def _stop_remote_runner_instance(
+        self,
+        session: str,
+        instance_id: str,
+        *,
+        prev_instance_id: str = "",
+        log: LogFn | None = None,
+    ) -> bool | None:
+        """Stop `instance_id` on remote VM and optionally report whether `prev_instance_id` is still alive (`True`/`False`/`None`)."""
+        if not instance_id:
+            return None
+        proc = self.client.ssh_run(
+            session,
+            STOP_RUNNER_BY_INSTANCE_BASH,
+            args=(instance_id, prev_instance_id),
+            timeout=20,
+            check=False,
+        )
+        if getattr(proc, "returncode", 0) != 0:
+            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            raise ColabCLIError(
+                f"清理远端未完成推理进程失败（instance={instance_id[:8]}, 退出码 {proc.returncode}）：{detail or '未知错误'}"
+            )
+        self._emit(log, f"    已确认清理未完成的远端推理进程（instance={instance_id[:8]}）")
+        out = str(getattr(proc, "stdout", "") or "")
+        if "PREV_RUNNER_ALIVE=1" in out:
+            return True
+        if "PREV_RUNNER_ALIVE=0" in out:
+            return False
+        return None
+
     def _ensure_session_with_lease(
         self,
         session: str,
         gpu: str,
         *,
         lease_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+        reuse_only: bool = False,
+        expected_endpoint: str = "",
     ) -> tuple[Any, bool, bool]:
         """Call `ensure_session` acquiring `lease_id` atomically inside `session_<name>.lock` whenever supported."""
         lease_acquired = False
@@ -708,10 +842,27 @@ class WorkstationManager:
                 self.leases.acquire(session, info.endpoint, lease_id)
                 lease_acquired = True
 
+        extra_kwargs: dict[str, Any] = {}
+        if cancel_event is not None and _accepts_kwarg(self.client.ensure_session, "cancel_event"):
+            extra_kwargs["cancel_event"] = cancel_event
+        if reuse_only and _accepts_kwarg(self.client.ensure_session, "reuse_only"):
+            extra_kwargs["reuse_only"] = True
+        if expected_endpoint and _accepts_kwarg(self.client.ensure_session, "expected_endpoint"):
+            extra_kwargs["expected_endpoint"] = expected_endpoint
+
+        if (reuse_only or expected_endpoint) and not _accepts_kwarg(self.client.ensure_session, "reuse_only"):
+            existing = self.client.inspect_session(session)
+            if reuse_only and not existing.exists:
+                raise ColabCLIError(f"要复用的机器 '{session}' 已不存在，已中止操作，未开启新机器。")
+            if expected_endpoint and existing.endpoint != expected_endpoint:
+                raise ColabCLIError(
+                    f"会话 '{session}' 的实例已变更（预期 {expected_endpoint}，当前 {existing.endpoint or '未知'}），请刷新页面后重试。"
+                )
+
         if lease_id and _accepts_kwarg(self.client.ensure_session, "on_locked"):
-            info, created = self.client.ensure_session(session, gpu, on_locked=_on_locked)
+            info, created = self.client.ensure_session(session, gpu, on_locked=_on_locked, **extra_kwargs)
         else:
-            info, created = self.client.ensure_session(session, gpu)
+            info, created = self.client.ensure_session(session, gpu, **extra_kwargs)
             if lease_id and info.endpoint:
                 try:
                     _on_locked(info, created)
@@ -733,13 +884,19 @@ class WorkstationManager:
         (otherwise marks `reclaim_requested=True` so the last failing lease holder stops the orphaned GPU)."""
         self._emit(log, f"⚠️ 步骤失败，正在检查并自动回收本次新建的 Colab 实例 '{session}' ({endpoint or 'unknown'})...")
         try:
-            self.stop_machine(
+            res = self.stop_machine(
                 session=session,
                 only_if_endpoint=endpoint,
                 release_lease_id=lease_id,
                 request_reclaim=True,
                 log=log,
             )
+            stop_info = (res or {}).get("stop") or {}
+            if not stop_info.get("skipped_active_leases") and not stop_info.get("endpoint_verified_gone"):
+                raise ColabCLIError(
+                    f"停费未确认：未能核实本次新建实例 '{session}' ({endpoint or 'unknown'}) 已释放，"
+                    "请立即手动检查 `colab sessions`！"
+                )
         except Exception as cleanup_exc:
             self._emit(
                 log,
@@ -787,10 +944,14 @@ class WorkstationManager:
         readonly_drive: bool = False,
         note: str = "",
         lease_id: str | None = None,
+        reuse_only: bool = False,
+        expected_endpoint: str = "",
+        cancel_event: threading.Event | None = None,
         log: LogFn | None = None,
     ) -> dict[str, Any]:
         clean_session = validate_safe_identifier(session, "会话名称")
         norm_gpu = normalize_gpu(gpu)
+        self._check_cancelled(cancel_event, "已取消启动机器")
         if mount_drive and hasattr(self.client, "ensure_drive_ready"):
             self.client.ensure_drive_ready()
         self._emit(log, f"[1/3] 准备 Colab 会话 '{clean_session}'（目标硬件: {norm_gpu}）...")
@@ -805,10 +966,18 @@ class WorkstationManager:
         effective_lease_id = lease_id or f"up_{uuid.uuid4().hex[:8]}"
 
         info, created, lease_acquired = self._ensure_session_with_lease(
-            clean_session, norm_gpu, lease_id=effective_lease_id
+            clean_session,
+            norm_gpu,
+            lease_id=effective_lease_id,
+            cancel_event=cancel_event,
+            reuse_only=reuse_only,
+            expected_endpoint=expected_endpoint,
         )
-        # Protect EVERY step after allocation (including meter recording!) so nothing can leak a newly allocated GPU
+        # Protect EVERY step after allocation (including cancel checks, meter recording, and temp lease release!)
+        # so nothing can leak a newly allocated GPU before delivery.
+        temp_lease_released = False
         try:
+            self._check_cancelled(cancel_event, "已取消启动机器，正在回收新建实例")
             meter_entry = self.meter.record_start(
                 clean_session,
                 norm_gpu,
@@ -823,32 +992,40 @@ class WorkstationManager:
 
             drive_result: dict[str, Any] | None = None
             if mount_drive:
+                self._check_cancelled(cancel_event, "已取消启动机器，正在回收新建实例")
                 self._emit(log, "[2/3] 正在通过 colab-ext 零浏览器静默挂载 Google Drive...")
-                drive_result = self.client.mount_drive(clean_session, readonly=readonly_drive)
+                mount_kwargs: dict[str, Any] = {"readonly": readonly_drive}
+                if cancel_event is not None and _accepts_kwarg(self.client.mount_drive, "cancel_event"):
+                    mount_kwargs["cancel_event"] = cancel_event
+                drive_result = self.client.mount_drive(clean_session, **mount_kwargs)
                 self._emit(log, f"    Drive 已挂载至 {drive_result['mount_path']}")
 
+            self._check_cancelled(cancel_event, "已取消启动机器，正在回收新建实例")
             self._emit(log, "[3/3] 初始化云端工作目录 /content/workstation ...")
-            self._ensure_remote_runtime_dir(clean_session)
+            self._ensure_remote_runtime_dir(clean_session, cancel_event=cancel_event)
+            self._check_cancelled(cancel_event, "已取消启动机器，正在回收新建实例")
+
+            if own_temp_lease and lease_acquired and info.endpoint:
+                self.leases.clear_reclaim_request(info.endpoint)
+                self.leases.release(info.endpoint, effective_lease_id)
+                temp_lease_released = True
         except BaseException:
+            active_lease = effective_lease_id if (lease_acquired and not temp_lease_released) else None
             if created:
                 self._safe_rollback_new_session(
                     clean_session,
                     endpoint=info.endpoint,
-                    lease_id=effective_lease_id if lease_acquired else None,
+                    lease_id=active_lease,
                     log=log,
                 )
-            elif lease_acquired and info.endpoint:
+            elif active_lease and info.endpoint:
                 self._release_reused_lease(
                     clean_session,
                     endpoint=info.endpoint,
-                    lease_id=effective_lease_id,
+                    lease_id=active_lease,
                     log=log,
                 )
             raise
-
-        if own_temp_lease and lease_acquired and info.endpoint:
-            self.leases.clear_reclaim_request(info.endpoint)
-            self.leases.release(info.endpoint, effective_lease_id)
 
         return {
             "session": info.to_dict(),
@@ -1010,7 +1187,11 @@ class WorkstationManager:
         *,
         expected_repo: str,
         expected_revision: str = "",
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
+        ssh_kwargs: dict[str, Any] = {"timeout": 30}
+        if cancel_event is not None and _accepts_kwarg(self.client.ssh_run, "cancel_event"):
+            ssh_kwargs["cancel_event"] = cancel_event
         proc = self.client.ssh_run(
             session,
             'python3 "$1" check-cache --dir "$2" --allowed-root "$3" --expected-repo "$4" --expected-revision "$5"',
@@ -1021,19 +1202,87 @@ class WorkstationManager:
                 expected_repo,
                 expected_revision,
             ),
-            timeout=30,
+            **ssh_kwargs,
         )
         return extract_cws_json((proc.stdout or "") + "\n" + (proc.stderr or ""))
+
+    def refresh_drive_cache_direct(
+        self,
+        *,
+        log: LogFn | None = None,
+    ) -> dict[str, Any]:
+        """Inspect Google Drive directly via Drive REST API (0 CCU, no Colab VM required) and persist snapshot."""
+        if hasattr(self.client, "ensure_drive_ready"):
+            self.client.ensure_drive_ready()
+        if not (hasattr(self.client, "drive_token_and_account") or hasattr(self.client, "drive_access_token")):
+            raise ColabCLIError("当前客户端不支持直连 Google Drive API 扫描")
+        self._emit(log, "正在直连 Google Drive API 同步网盘模型与数据集缓存（0 算力、无需开机）...")
+        scan_seq, base_version = self.drive_cache.begin_full_scan()
+        expected_models = {
+            m.key: (m.repo_id, m.revision or "")
+            for m in self.registry.list()
+            if not m.base_model_key
+        }
+        token_and_acct_fn = getattr(self.client, "drive_token_and_account", None)
+        if callable(token_and_acct_fn):
+            token, acct_fp = token_and_acct_fn()
+            # Legacy extension without atomic identity fields: do NOT cross-bind via separate `drive show`!
+            can_persist = bool(acct_fp)
+        else:
+            acct_fp = self.current_drive_account_fingerprint(force_refresh=True)
+            token = self.client.drive_access_token()
+            can_persist = True
+        try:
+            result = scan_drive_via_api(
+                token,
+                self.settings.drive_root_name,
+                expected_models=expected_models,
+                account_fingerprint=acct_fp if can_persist else None,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ColabCLIError(f"直连 Google Drive API 扫描失败：{exc}") from exc
+        if not can_persist:
+            self._emit(
+                log,
+                "    已完成实时网盘扫描（当前 colab-ext 未返回原子账号身份，为防多账号串用跳过本地落盘）。",
+            )
+            return {
+                **result,
+                "scanned": True,
+                "full_scan": not bool(result.get("partial_error") or result.get("truncated")),
+                "ok": True,
+            }
+        saved = self.drive_cache.save(
+            result,
+            source="drive_api",
+            base_version=base_version,
+            scan_seq=scan_seq,
+            account_fingerprint=acct_fp,
+            full_scan=not bool(result.get("partial_error") or result.get("truncated")),
+        )
+        self._emit(
+            log,
+            f"    同步完成：已缓存 {sum(1 for m in saved['models'] if m.get('ready'))} 个模型、"
+            f"{len(saved['datasets'])} 个数据集、{len(saved['checkpoints'])} 个 LoRA 产物。",
+        )
+        return {**result, **saved, "ok": True}
 
     def scan_drive_cache(
         self,
         *,
         session: str | None = None,
         auto_start_cpu: bool = False,
+        prefer_direct_api: bool = True,
         log: LogFn | None = None,
     ) -> dict[str, Any]:
         if hasattr(self.client, "ensure_drive_ready"):
             self.client.ensure_drive_ready()
+        if prefer_direct_api and not session and hasattr(self.client, "drive_access_token"):
+            try:
+                return self.refresh_drive_cache_direct(log=log)
+            except ColabCLIError as exc:
+                self._emit(log, f"    直连 Drive API 不可用（{exc}），自动回退到 Colab 会话扫描...")
+
         target_session = validate_safe_identifier(session, "会话名称") if session else None
         if not target_session:
             active = self.client.sessions()
@@ -1042,7 +1291,9 @@ class WorkstationManager:
                 target_session = cpu_sessions[0].name if cpu_sessions else active[0].name
             elif auto_start_cpu:
                 target_session = self.settings.prep_session
-                self.start_machine(session=target_session, gpu="CPU", mount_drive=True, note="扫描 Drive 缓存", log=log)
+                self.start_machine(
+                    session=target_session, gpu="CPU", mount_drive=True, note="扫描 Drive 缓存", log=log
+                )
             else:
                 raise ColabCLIError(
                     "当前没有活跃的 Colab 会话来扫描 Google Drive。"
@@ -1066,11 +1317,57 @@ class WorkstationManager:
             "if res.returncode != 0:\n"
             "    raise SystemExit(res.returncode)\n"
         )
+        scan_seq, base_version = self.drive_cache.begin_full_scan()
+        acct_fp = self.current_drive_account_fingerprint(force_refresh=True)
+        expected_models = {
+            m.key: (m.repo_id, m.revision or "")
+            for m in self.registry.list()
+            if not m.base_model_key
+        }
         proc = self.client.exec_python(target_session, scan_code, timeout=90)
         result = extract_cws_json((proc.stdout or "") + "\n" + (proc.stderr or ""))
         if not result.get("ok"):
             raise ColabCLIError(f"扫描 Drive 缓存失败：{result.get('error')}")
+        # Apply the same expected repo/revision verification as REST scanning so VM fallback never marks mismatched cache ready.
+        checked_models: list[dict[str, Any]] = []
+        partial_error = bool(result.get("partial_error", False))
+        for item in result.get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            if entry.get("status") == "error" or entry.get("scan_error"):
+                entry["ready"] = False
+                entry["status"] = "error"
+                partial_error = True
+            else:
+                mkey = str(entry.get("key") or "")
+                if entry.get("ready") and mkey in expected_models:
+                    exp_repo, exp_rev = expected_models[mkey]
+                    st, reason = match_cached_model_entry(entry, expected_repo=exp_repo, expected_revision=exp_rev)
+                    if st == "mismatch":
+                        entry["ready"] = False
+                        entry["status"] = "mismatch"
+                        entry["reason"] = reason
+                    else:
+                        entry["status"] = "ready"
+            checked_models.append(entry)
+        result["models"] = checked_models
+        result["partial_error"] = partial_error
         result["scanned_via_session"] = target_session
+        # Real multi-account clients cannot atomically bind a VM mount to local `drive show`, so only persist
+        # VM fallback scans when no account identity isolation applies (e.g. single-scope/test clients).
+        if acct_fp is None:
+            saved = self.drive_cache.save(
+                {**result, "drive_root": self.drive_scope_root()},
+                source="colab_vm",
+                base_version=base_version,
+                scan_seq=scan_seq,
+                account_fingerprint=acct_fp,
+                full_scan=not partial_error,
+            )
+            result["scanned_at"] = saved["scanned_at"]
+        else:
+            result["scanned_at"] = datetime.now(UTC).isoformat()
         return result
 
     def download_model(
@@ -1079,16 +1376,43 @@ class WorkstationManager:
         *,
         session: str | None = None,
         allow_gpu_download: bool = False,
+        require_cpu: bool = False,
         keep_prep_session: bool = False,
         revision: str = "",
+        cancel_event: threading.Event | None = None,
         log: LogFn | None = None,
     ) -> dict[str, Any]:
         """Stage 2a: Download HF weights into immutable Drive revision using 0 CCU CPU by default."""
-        model = self.registry.get(model_key)
-        target_session = validate_safe_identifier(session or self.settings.prep_session, "会话名称")
+        requested_model = self.registry.get(model_key)
+        cache_key = requested_model.base_model_key or requested_model.key
+        if requested_model.base_model_key and self.registry.exists(requested_model.base_model_key):
+            model = self.registry.get(requested_model.base_model_key)
+        else:
+            model = requested_model
 
+        op_acct_fp = self.current_drive_account_fingerprint(force_refresh=True)
+        target_session = validate_safe_identifier(session or self.settings.prep_session, "会话名称")
         existing = self.client.inspect_session(target_session)
-        target_hw = existing.hardware if existing.exists else "CPU"
+        target_hw = (existing.hardware or "CPU").upper() if existing.exists else "CPU"
+        if require_cpu and target_hw != "CPU":
+            if session:
+                raise ColabCLIError(
+                    f"已拦截付费下载：会话 '{target_session}' 当前是付费 {target_hw} 机器，不能用于 0 算力免费下载。"
+                    "请留空会话名自动启用免费 CPU，或显式关闭仅限 CPU 限制。"
+                )
+            # Auto-pick a dedicated free CPU session name so "0 算力免费下载" NEVER silently uses a paid GPU!
+            base_cpu = f"{self.settings.prep_session}-cpu"
+            picked = base_cpu
+            for idx in range(1, 20):
+                cand = base_cpu if idx == 1 else f"{base_cpu}-{idx}"
+                cand_info = self.client.inspect_session(cand)
+                if not cand_info.exists or (cand_info.hardware or "").upper() == "CPU":
+                    picked = cand
+                    break
+            else:
+                raise ColabCLIError("无法找到可用的免费 CPU 会话，请先关闭占用的付费会话后再重试。")
+            target_session = picked
+            target_hw = "CPU"
         guard = evaluate_download_gpu(target_hw, model.disk_gb, allow_gpu_download=allow_gpu_download)
         if guard.level == "block":
             raise ColabCLIError(guard.message)
@@ -1104,23 +1428,32 @@ class WorkstationManager:
             session=target_session,
             gpu=target_hw,
             mount_drive=True,
-            note=f"0 CCU 下载模型 {model.key}" if target_hw == "CPU" else f"下载模型 {model.key}",
+            note=f"0 CCU 下载模型 {cache_key}" if target_hw == "CPU" else f"下载模型 {cache_key}",
             lease_id=lease_id,
+            cancel_event=cancel_event,
             log=log,
         )
         created_cpu = bool(m_info.get("created"))
         endpoint = str((m_info.get("session") or {}).get("endpoint", ""))
 
         effective_revision = revision.strip() or (model.revision or "")
-        drive_dest = f"{self.settings.drive_models_dir}/{model.key}"
+        drive_dest = f"{self.settings.drive_models_dir}/{cache_key}"
         remote_token_file = ""
         try:
+            self._check_cancelled(cancel_event, "已取消下载任务")
             self._emit(log, "[2/4] 安装 huggingface_hub 并上传远端同步脚本...")
-            self.client.install_packages(target_session, ["huggingface_hub"])
-            remote_script = self._upload_helper(target_session, "drive_sync.py")
+            pip_kwargs: dict[str, Any] = {}
+            if cancel_event is not None and _accepts_kwarg(self.client.install_packages, "cancel_event"):
+                pip_kwargs["cancel_event"] = cancel_event
+            self.client.install_packages(target_session, ["huggingface_hub"], **pip_kwargs)
+            remote_script = self._upload_helper(target_session, "drive_sync.py", cancel_event=cancel_event)
             remote_token_file = self.upload_hf_token_file(target_session)
 
+            self._check_cancelled(cancel_event, "已取消下载任务")
             self._emit(log, f"[3/4] 开始从 HuggingFace 下载 {model.repo_id} -> {drive_dest}（预计 {model.disk_gb}GB）...")
+            dl_ssh_kwargs: dict[str, Any] = {"timeout": 3600}
+            if cancel_event is not None and _accepts_kwarg(self.client.ssh_run, "cancel_event"):
+                dl_ssh_kwargs["cancel_event"] = cancel_event
             proc = self.client.ssh_run(
                 target_session,
                 'python3 "$1" download --repo-id "$2" --model-key "$3" --dest "$4" '
@@ -1128,13 +1461,13 @@ class WorkstationManager:
                 args=(
                     remote_script,
                     model.repo_id,
-                    model.key,
+                    cache_key,
                     drive_dest,
                     self.settings.drive_models_dir,
                     remote_token_file,
                     effective_revision,
                 ),
-                timeout=3600,
+                **dl_ssh_kwargs,
             )
             res = extract_cws_json((proc.stdout or "") + "\n" + (proc.stderr or ""))
             if not res.get("ok"):
@@ -1177,8 +1510,28 @@ class WorkstationManager:
                 )
             self._emit(log, "[4/4] 下载完成并已原子发布到 Google Drive。")
 
+        if callable(getattr(self.client, "drive_token_and_account", None)):
+            # Always update real multi-account caches via the atomic token-bound REST scan (eliminating mount vs drive-show race).
+            try:
+                self.refresh_drive_cache_direct(log=log)
+            except ColabCLIError:
+                pass
+        elif op_acct_fp is None:
+            try:
+                self.drive_cache.upsert_model(
+                    model_key=cache_key,
+                    repo_id=model.repo_id,
+                    drive_path=drive_dest,
+                    manifest=res.get("manifest"),
+                    drive_root=self.drive_scope_root(),
+                    account_fingerprint=op_acct_fp,
+                )
+            except OSError:
+                pass
+
         return {
-            "model_key": model.key,
+            "model_key": cache_key,
+            "requested_model_key": requested_model.key,
             "repo_id": model.repo_id,
             "drive_path": drive_dest,
             "session": target_session,
@@ -1201,6 +1554,9 @@ class WorkstationManager:
         wait_ready: bool = True,
         ready_timeout_sec: float = 600.0,
         local_port: int | None = None,
+        reuse_only: bool = False,
+        expected_endpoint: str = "",
+        cancel_event: threading.Event | None = None,
         log: LogFn | None = None,
     ) -> dict[str, Any]:
         """Stage 2b: Boot GPU VM, verify & stage Drive cache -> NVMe, launch runner & wait until ready."""
@@ -1237,6 +1593,33 @@ class WorkstationManager:
         lease_prefix = f"deploy_{target_session}_"
         lease_id = f"{lease_prefix}{uuid.uuid4().hex[:8]}"
 
+        # H3: Fail fast BEFORE allocating a high-cost GPU if Drive cache is known missing or repo/revision mismatched!
+        if use_drive_cache and not force_gpu:
+            high_cost_dl_guard = evaluate_download_gpu(target_gpu, model.disk_gb, allow_gpu_download=False)
+            if high_cost_dl_guard.level == "block":
+                snap = self.load_scoped_drive_cache()
+                if not snap.get("full_scan") and callable(getattr(self.client, "drive_token_and_account", None)):
+                    try:
+                        # Use the live scan return value directly so non-persisted legacy-extension scans STILL protect G4!
+                        snap = self.refresh_drive_cache_direct(log=log)
+                    except ColabCLIError:
+                        pass
+                cached_match = next((m for m in (snap.get("models") or []) if m.get("key") == base_key), None)
+                match_status, match_reason = match_cached_model_entry(
+                    cached_match,
+                    expected_repo=model.repo_id,
+                    expected_revision=model.revision or "",
+                )
+                known_missing = bool(snap.get("full_scan") and not snap.get("partial_error") and match_status == "missing")
+                if match_status == "mismatch" or known_missing:
+                    reason = match_reason or "未在 Google Drive 找到有效缓存"
+                    raise ColabCLIError(
+                        f"已提前拦截（0 算力消耗）：Google Drive 中尚未缓存匹配版本的模型 '{base_key}'（{reason}），"
+                        f"为防止开启高价 {target_gpu} 后白烧额度，请先执行 0 算力免费下载 `cws model download {base_key}`，"
+                        "或显式勾选/传 `--force-gpu` 强制继续。"
+                    )
+
+        self._check_cancelled(cancel_event, "已取消部署任务")
         self._emit(log, f"[1/6] 启动或复用 GPU 会话 '{target_session}'（显卡: {target_gpu}）...")
         machine_info = self.start_machine(
             session=target_session,
@@ -1244,13 +1627,28 @@ class WorkstationManager:
             mount_drive=use_drive_cache or (bool(model.lora_path) and not str(model.lora_path).startswith("hf:")),
             note=f"部署模型 {model.key}",
             lease_id=lease_id,
+            reuse_only=reuse_only,
+            expected_endpoint=expected_endpoint,
+            cancel_event=cancel_event,
             log=log,
         )
         created_new_gpu = bool(machine_info.get("created"))
         endpoint = str((machine_info.get("session") or {}).get("endpoint", ""))
         remote_token_file = ""
+        started_instance_id = ""
+        prev_instance_id = ""
+        launch_invoked = False
+        old_runner_replaced = False
+        started_tunnel_pid: int | None = None
+
+        def _ssh_cancel_kwargs(timeout_val: float) -> dict[str, Any]:
+            kw: dict[str, Any] = {"timeout": timeout_val}
+            if cancel_event is not None and _accepts_kwarg(self.client.ssh_run, "cancel_event"):
+                kw["cancel_event"] = cancel_event
+            return kw
 
         try:
+            self._check_cancelled(cancel_event, "已取消部署任务")
             # Colab allows only 1 concurrent SSH session per runtime; cleanly pause our own tunnel on the
             # same session before running SSH deploy commands, then reconnect at step [6/6].
             t_status = self.tunnel.status()
@@ -1259,15 +1657,19 @@ class WorkstationManager:
                     log,
                     f"    检测到会话 '{target_session}' 已有本地隧道占用 SSH 通道，先临时断开，部署就绪后自动重连...",
                 )
-                self.tunnel.stop()
+                if _accepts_kwarg(self.tunnel.stop, "expected_pid"):
+                    self.tunnel.stop(expected_pid=t_status.get("pid"), expected_session=target_session)
+                else:
+                    self.tunnel.stop()
 
             drive_model_dir = f"{self.settings.drive_models_dir}/{base_key}"
             nvme_model_dir = f"{self.settings.remote_models_dir}/{base_key}"
             resolved_model_path = model.repo_id
             stage_info: dict[str, Any] | None = None
 
-            remote_sync_script = self._upload_helper(target_session, "drive_sync.py")
+            remote_sync_script = self._upload_helper(target_session, "drive_sync.py", cancel_event=cancel_event)
             if use_drive_cache:
+                self._check_cancelled(cancel_event, "已取消部署任务")
                 self._emit(log, "[2/6] 校验 Google Drive 缓存版本并拷贝至本地 NVMe SSD（避免 FUSE 限速）...")
                 cache_chk = self.check_remote_model_cache(
                     target_session,
@@ -1275,8 +1677,10 @@ class WorkstationManager:
                     drive_model_dir,
                     expected_repo=model.repo_id,
                     expected_revision=model.revision or "",
+                    cancel_event=cancel_event,
                 )
                 if cache_chk.get("hit"):
+                    self._check_cancelled(cancel_event, "已取消部署任务")
                     stage_proc = self.client.ssh_run(
                         target_session,
                         'python3 "$1" stage --src "$2" --dst "$3" '
@@ -1291,7 +1695,7 @@ class WorkstationManager:
                             model.repo_id,
                             model.revision or "",
                         ),
-                        timeout=1800,
+                        **_ssh_cancel_kwargs(1800),
                     )
                     stage_info = extract_cws_json((stage_proc.stdout or "") + "\n" + (stage_proc.stderr or ""))
                     if not stage_info.get("ok"):
@@ -1322,6 +1726,7 @@ class WorkstationManager:
 
             resolved_lora_path = ""
             if model.lora_path:
+                self._check_cancelled(cancel_event, "已取消部署任务")
                 if model.lora_path.startswith("hf:"):
                     resolved_lora_path = model.lora_path[3:]
                 else:
@@ -1339,19 +1744,24 @@ class WorkstationManager:
                             self.settings.drive_checkpoints_dir,
                             f"{self.settings.remote_work_root}/loras",
                         ),
-                        timeout=300,
+                        **_ssh_cancel_kwargs(300),
                     )
                     lora_res = extract_cws_json((lora_proc.stdout or "") + "\n" + (lora_proc.stderr or ""))
                     if not lora_res.get("ok"):
                         raise ColabCLIError(f"同步 LoRA 权重失败：{lora_res.get('error')}")
                     resolved_lora_path = dst_lora
 
+            self._check_cancelled(cancel_event, "已取消部署任务")
             pkgs = packages_for_model(model, load_in_4bit=load_in_4bit)
             self._emit(log, f"[3/6] 在 Colab 实例安装运行时依赖（{len(pkgs)} 个包，跳过重装 torch）...")
-            self.client.install_packages(target_session, pkgs)
+            pip_kwargs: dict[str, Any] = {}
+            if cancel_event is not None and _accepts_kwarg(self.client.install_packages, "cancel_event"):
+                pip_kwargs["cancel_event"] = cancel_event
+            self.client.install_packages(target_session, pkgs, **pip_kwargs)
 
+            self._check_cancelled(cancel_event, "已取消部署任务")
             self._emit(log, "[4/6] 上传统一推理引擎 remote/runner.py ...")
-            self._upload_helper(target_session, "runner.py")
+            self._upload_helper(target_session, "runner.py", cancel_event=cancel_event)
             remote_token_file = self.upload_hf_token_file(target_session)
 
             effective_gguf_file = model.gguf_file or ""
@@ -1363,8 +1773,14 @@ class WorkstationManager:
             ):
                 effective_gguf_file = "gguf/base-v7-Q8_0.gguf"
 
+            self._check_cancelled(cancel_event, "已取消部署任务")
+            prev_dep = self.load_deployment_state()
+            if isinstance(prev_dep, dict) and prev_dep.get("session") == target_session:
+                prev_instance_id = str(prev_dep.get("instance_id") or "")
             instance_id = uuid.uuid4().hex
             self._emit(log, f"[5/6] 启动远端推理服务并校验新实例 /health（capability={model.capability}, runtime={model.runtime}）...")
+            launch_invoked = True
+            started_instance_id = instance_id
             launch_proc = self.client.ssh_run(
                 target_session,
                 LAUNCH_RUNNER_BASH,
@@ -1386,8 +1802,9 @@ class WorkstationManager:
                     remote_token_file,
                     effective_gguf_file,
                 ),
-                timeout=120,
+                **_ssh_cancel_kwargs(120),
             )
+            old_runner_replaced = True
             if launch_proc.stdout.strip():
                 self._emit(log, "    " + launch_proc.stdout.strip())
 
@@ -1395,30 +1812,36 @@ class WorkstationManager:
             runner_health: dict[str, Any] | None = None
             effective_local_port = local_port or self.settings.remote_port
             if start_tunnel:
+                self._check_cancelled(cancel_event, "已取消部署任务")
                 self._emit(log, "[6/6] 建立本地 SSH 隧道并等待远端模型加载就绪（自动拦截加载报错）...")
                 tunnel_info = self.tunnel.start(
                     target_session,
                     local_port=effective_local_port,
                     remote_port=self.settings.remote_server_port,
                 )
+                if not tunnel_info.get("reused"):
+                    started_tunnel_pid = int(tunnel_info["pid"]) if isinstance(tunnel_info.get("pid"), int) else -1
                 effective_local_port = int(tunnel_info["local_port"])
                 runner_health = self._verify_forwarded_runner(
                     effective_local_port,
                     instance_id,
                     wait_ready=wait_ready,
                     ready_timeout_sec=ready_timeout_sec,
+                    cancel_event=cancel_event,
                 )
                 self._emit(
                     log,
                     f"    隧道与模型校验通过（status={runner_health.get('status')}）：127.0.0.1:{effective_local_port} -> Colab({target_session})",
                 )
             elif wait_ready:
+                self._check_cancelled(cancel_event, "已取消部署任务")
                 self._emit(log, "[6/6] 已跳过隧道，正在远端直接轮询模型加载直至就绪（自动拦截加载报错）...")
                 runner_health = self._verify_remote_runner_direct(
                     target_session,
                     self.settings.remote_server_port,
                     instance_id,
                     ready_timeout_sec=ready_timeout_sec,
+                    cancel_event=cancel_event,
                 )
                 self._emit(
                     log,
@@ -1427,6 +1850,7 @@ class WorkstationManager:
             else:
                 self._emit(log, "[6/6] 已按要求跳过隧道与就绪等待，可稍后执行 `cws tunnel start`。")
 
+            self._check_cancelled(cancel_event, "已取消部署任务")
             deployment = {
                 "session": target_session,
                 "endpoint": endpoint,
@@ -1458,11 +1882,52 @@ class WorkstationManager:
                     prefix=lease_prefix,
                     keep_lease_id=lease_id,
                 )
-        except BaseException:
+        except BaseException as exc:
             if created_new_gpu:
                 self._safe_rollback_new_session(target_session, endpoint=endpoint, lease_id=lease_id, log=log)
-            elif endpoint:
-                self._release_reused_lease(target_session, endpoint=endpoint, lease_id=lease_id, log=log)
+            else:
+                cleanup_errors: list[str] = []
+                if started_tunnel_pid is not None:
+                    try:
+                        if _accepts_kwarg(self.tunnel.stop, "expected_pid") and started_tunnel_pid > 0:
+                            self.tunnel.stop(expected_pid=started_tunnel_pid, expected_session=target_session)
+                        else:
+                            self.tunnel.stop()
+                    except Exception as tunnel_exc:  # noqa: BLE001
+                        cleanup_errors.append(f"清理本地隧道失败：{tunnel_exc}")
+                        self._emit(log, f"    ⚠️ 清理本次建立的本地隧道失败：{tunnel_exc}")
+                if launch_invoked and started_instance_id:
+                    prev_runner_alive: bool | None = None
+                    try:
+                        prev_runner_alive = self._stop_remote_runner_instance(
+                            target_session,
+                            started_instance_id,
+                            prev_instance_id=prev_instance_id,
+                            log=log,
+                        )
+                    except Exception as runner_exc:  # noqa: BLE001
+                        cleanup_errors.append(str(runner_exc))
+                        self._emit(log, f"    ❌ {runner_exc}")
+                    try:
+                        # Remove prev_instance_id when LAUNCH_RUNNER_BASH completed OR remote check proved prev runner is dead!
+                        clear_prev = old_runner_replaced or (prev_runner_alive is False)
+                        match_ids = (
+                            tuple(x for x in (started_instance_id, prev_instance_id) if x)
+                            if clear_prev
+                            else (started_instance_id,)
+                        )
+                        self.clear_deployment_if_session(
+                            target_session, endpoint=endpoint, expected_instance_ids=match_ids
+                        )
+                    except OSError:
+                        pass
+                if endpoint:
+                    self._release_reused_lease(target_session, endpoint=endpoint, lease_id=lease_id, log=log)
+                if cleanup_errors:
+                    raise ColabCLIError(
+                        f"部署中止（{exc}），但复用机清理未确认完成（{'; '.join(cleanup_errors)}），"
+                        f"请检查机器 '{target_session}' 状态或查看日志。"
+                    ) from exc
             raise
         finally:
             if remote_token_file:

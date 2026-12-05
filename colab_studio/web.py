@@ -15,8 +15,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from colab_studio.colab_cli import ColabClient, ColabCLIError
+from colab_studio.colab_cli import VALID_ENDPOINT_RE, ColabClient, ColabCLIError
 from colab_studio.config import GPU_CATALOG, GPU_ORDER, Settings, load_settings, validate_safe_identifier
+from colab_studio.drive_cache import match_cached_model_entry
 from colab_studio.inference import (
     ChatRequest,
     GenerateRequest,
@@ -27,7 +28,7 @@ from colab_studio.inference import (
 from colab_studio.jobs import LocalTaskManager
 from colab_studio.meter import BillingMeter
 from colab_studio.prepare import WorkstationManager, resolve_active_remote_url
-from colab_studio.registry import Capability, ModelRegistry, ModelSpec, evaluate_deploy_gpu
+from colab_studio.registry import Capability, ModelRegistry, ModelSpec, evaluate_deploy_gpu, evaluate_download_gpu
 from colab_studio.training import TrainingManager, TrainStartParams
 from colab_studio.tunnel import KeepaliveManager, TunnelManager
 
@@ -60,13 +61,28 @@ class MachineUpRequest(BaseModel):
         return validate_safe_identifier(value, "会话名称")
 
 
+def _opt_endpoint(value: str | None) -> str:
+    if value is None or not value.strip():
+        return ""
+    cleaned = value.strip()
+    if not VALID_ENDPOINT_RE.match(cleaned):
+        raise ValueError(f"非法实例 endpoint 标识：{cleaned!r}")
+    return cleaned
+
+
 class MachineStopRequest(BaseModel):
     session: str = Field(..., min_length=1, max_length=64)
+    only_if_endpoint: str = ""
 
     @field_validator("session")
     @classmethod
     def check_session(cls, value: str) -> str:
         return validate_safe_identifier(value, "会话名称")
+
+    @field_validator("only_if_endpoint")
+    @classmethod
+    def check_endpoint(cls, value: str) -> str:
+        return _opt_endpoint(value)
 
 
 class TunnelStartRequest(BaseModel):
@@ -94,6 +110,7 @@ class CacheScanRequest(BaseModel):
 class ModelDownloadRequest(BaseModel):
     session: str | None = None
     allow_gpu_download: bool = False
+    require_cpu: bool = False
     keep_prep_session: bool = False
     revision: str = ""
 
@@ -112,11 +129,18 @@ class ModelDeployRequest(BaseModel):
     force_gpu: bool = False
     start_tunnel: bool = True
     local_port: int | None = Field(default=None, ge=1024, le=65535)
+    reuse_only: bool = False
+    expected_endpoint: str = ""
 
     @field_validator("session")
     @classmethod
     def check_session(cls, value: str | None) -> str | None:
         return _opt_session(value)
+
+    @field_validator("expected_endpoint")
+    @classmethod
+    def check_endpoint(cls, value: str) -> str:
+        return _opt_endpoint(value)
 
 
 class RegisterLoraRequest(BaseModel):
@@ -194,6 +218,7 @@ def create_app(
     application.state.trainer = trainer
     application.state.tasks = tasks
     application.state.inference = inference
+    active_drive_refresh: asyncio.Task[dict[str, Any]] | None = None
 
     application.mount("/images", StaticFiles(directory=str(inference.images_dir)), name="images")
     application.mount("/videos", StaticFiles(directory=str(inference.videos_dir)), name="videos")
@@ -223,10 +248,12 @@ def create_app(
     @application.get("/api/v1/overview")
     async def overview() -> dict[str, Any]:
         gpu_list = [asdict(GPU_CATALOG[name]) for name in GPU_ORDER]
+        scoped_cache = await asyncio.to_thread(workstation.load_scoped_drive_cache)
         return {
             "gpus": gpu_list,
             "models": [m.model_dump() for m in registry.list()],
             "deployment": workstation.load_deployment_state(),
+            "drive_cache": scoped_cache,
             "tunnel": tunnel_mgr.status(),
             "meter_active": meter.active_sessions(),
             "train_jobs": trainer.list_jobs(),
@@ -243,6 +270,36 @@ def create_app(
     @application.get("/api/v1/doctor")
     async def doctor() -> dict[str, Any]:
         return await asyncio.to_thread(client_cli.doctor)
+
+    @application.get("/api/v1/drive/cache")
+    async def get_drive_cache() -> dict[str, Any]:
+        return await asyncio.to_thread(workstation.load_scoped_drive_cache)
+
+    @application.post("/api/v1/drive/cache/refresh")
+    async def refresh_drive_cache() -> dict[str, Any]:
+        nonlocal active_drive_refresh
+
+        async def _do_refresh() -> dict[str, Any]:
+            # Return the live scan result directly so non-persisted legacy-extension scans still return live data.
+            return await asyncio.to_thread(workstation.refresh_drive_cache_direct)
+
+        if active_drive_refresh is None or active_drive_refresh.done():
+            task = asyncio.create_task(_do_refresh())
+            active_drive_refresh = task
+
+            def _clear_when_done(done_task: asyncio.Task[dict[str, Any]]) -> None:
+                nonlocal active_drive_refresh
+                if active_drive_refresh is done_task:
+                    active_drive_refresh = None
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            task.add_done_callback(_clear_when_done)
+        current_task = active_drive_refresh
+        try:
+            return await asyncio.shield(current_task)
+        except ColabCLIError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @application.post("/api/v1/drive/consent")
     async def drive_consent() -> dict[str, Any]:
@@ -294,25 +351,42 @@ def create_app(
 
     @application.post("/api/v1/machines/up")
     async def machine_up(req: MachineUpRequest) -> dict[str, Any]:
-        return tasks.submit(
+        return tasks.submit_managed(
             "machine_up",
-            f"启动会话 {req.session} ({req.gpu.upper()})",
-            lambda log: workstation.start_machine(
+            f"开启 GPU 机器 {req.session} ({req.gpu.upper()})" if req.gpu.upper() != "CPU" else f"开启免费 CPU {req.session}",
+            lambda handle: workstation.start_machine(
                 session=req.session,
                 gpu=req.gpu,
                 mount_drive=req.mount_drive,
                 readonly_drive=req.readonly_drive,
-                log=log,
+                cancel_event=handle.cancel_event,
+                log=handle.log,
             ),
             dedupe_key=f"machine_up:{req.session}",
+            cancellable=True,
         )
 
     @application.post("/api/v1/machines/stop")
     async def machine_stop(req: MachineStopRequest) -> dict[str, Any]:
+        def _stop_and_check(log: Any) -> dict[str, Any]:
+            res = workstation.stop_machine(
+                session=req.session,
+                only_if_endpoint=req.only_if_endpoint,
+                log=log,
+            )
+            stop_info = res.get("stop") or {}
+            if req.only_if_endpoint and stop_info.get("skipped_endpoint_mismatch"):
+                cur_ep = stop_info.get("current_endpoint") or "未知"
+                raise ColabCLIError(
+                    f"机器 '{req.session}' 的实例已变更为 {cur_ep}（原确认对象为 {req.only_if_endpoint}），"
+                    "为避免误关新开的机器已中止停机，请刷新机器列表后重新确认。"
+                )
+            return res
+
         return tasks.submit(
             "machine_stop",
             f"停止并核验释放会话 {req.session}",
-            lambda log: workstation.stop_machine(session=req.session, log=log),
+            _stop_and_check,
             dedupe_key=f"machine_stop:{req.session}",
         )
 
@@ -360,9 +434,12 @@ def create_app(
         return [m.model_dump() for m in registry.list(capability=capability)]
 
     @application.post("/api/v1/models")
-    async def upsert_model(spec: ModelSpec) -> dict[str, Any]:
-        saved = registry.upsert(spec)
-        return saved.model_dump()
+    async def upsert_model(spec: ModelSpec, overwrite: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            saved = registry.upsert(spec, overwrite=overwrite)
+            return saved.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @application.delete("/api/v1/models/{key}")
     async def delete_model(key: str) -> dict[str, Any]:
@@ -371,14 +448,44 @@ def create_app(
         return {"deleted": True, "key": key}
 
     @application.get("/api/v1/models/{key}/gpu-check")
-    async def check_model_gpu(key: str, gpu: str) -> dict[str, Any]:
+    async def check_model_gpu(
+        key: str,
+        gpu: str,
+        use_drive_cache: bool = Query(default=True),
+    ) -> dict[str, Any]:
         try:
             spec = registry.get(key)
-            return evaluate_deploy_gpu(spec, gpu).model_dump()
+            vram_guard = evaluate_deploy_gpu(spec, gpu)
+            dl_guard = evaluate_download_gpu(gpu, spec.disk_gb, allow_gpu_download=False)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        base_key = spec.base_model_key or spec.key
+        snap = await asyncio.to_thread(workstation.load_scoped_drive_cache)
+        match = next((m for m in (snap.get("models") or []) if m.get("key") == base_key), None)
+        entry_status, _ = match_cached_model_entry(
+            match,
+            expected_repo=spec.repo_id,
+            expected_revision=spec.revision or "",
+        )
+        if entry_status in ("ready", "mismatch", "unknown"):
+            cache_status = entry_status
+        elif snap.get("full_scan") and not snap.get("partial_error"):
+            cache_status = "missing"
+        else:
+            cache_status = "unknown"
+        needs_pre_download = bool(
+            dl_guard.level == "block" and (not use_drive_cache or cache_status in ("missing", "mismatch"))
+        )
+        return {
+            **vram_guard.model_dump(),
+            "base_model_key": base_key,
+            "cache_status": cache_status,
+            "download_guard": dl_guard.model_dump(),
+            "needs_pre_download": needs_pre_download,
+        }
 
     @application.post("/api/v1/models/cache-scan")
     async def scan_cache(req: CacheScanRequest) -> dict[str, Any]:
@@ -399,18 +506,23 @@ def create_app(
             spec = registry.get(key)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return tasks.submit(
+        cache_key = spec.base_model_key or spec.key
+        return tasks.submit_managed(
             "model_download",
-            f"0 CCU 下载模型 {spec.key} 到 Google Drive",
-            lambda log: workstation.download_model(
-                spec.key,
+            f"免费预下载 {spec.name}",
+            lambda handle: workstation.download_model(
+                cache_key,
                 session=req.session,
                 allow_gpu_download=req.allow_gpu_download,
+                require_cpu=req.require_cpu,
                 keep_prep_session=req.keep_prep_session,
                 revision=req.revision,
-                log=log,
+                cancel_event=handle.cancel_event,
+                log=handle.log,
             ),
-            dedupe_key=f"model_download:{spec.key}",
+            dedupe_key=f"model_download:{cache_key}",
+            cancellable=True,
+            initial_meta={"model_key": cache_key},
         )
 
     @application.post("/api/v1/models/{key}/deploy")
@@ -420,10 +532,10 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         target_gpu = (req.gpu or spec.recommended_gpu).upper()
-        return tasks.submit(
+        return tasks.submit_managed(
             "model_deploy",
-            f"部署模型 {spec.key} 到 {target_gpu}",
-            lambda log: workstation.deploy_model(
+            f"部署 {spec.name} 到 {target_gpu}",
+            lambda handle: workstation.deploy_model(
                 spec.key,
                 session=req.session,
                 gpu=target_gpu,
@@ -433,9 +545,14 @@ def create_app(
                 force_gpu=req.force_gpu,
                 start_tunnel=req.start_tunnel,
                 local_port=req.local_port,
-                log=log,
+                reuse_only=req.reuse_only,
+                expected_endpoint=req.expected_endpoint,
+                cancel_event=handle.cancel_event,
+                log=handle.log,
             ),
             dedupe_key=f"model_deploy:{req.session or spec.key}",
+            cancellable=True,
+            initial_meta={"model_key": spec.key, "target_gpu": target_gpu, "session": req.session},
         )
 
     # ── Stage 3a: Unified Playground (Chat / Image / Video) ──

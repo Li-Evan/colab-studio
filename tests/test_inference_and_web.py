@@ -393,3 +393,812 @@ def test_web_drive_consent_returns_auth_url_and_supports_cancel(tmp_path: Path) 
                 break
             time.sleep(0.05)
         assert final_status == "cancelled"
+
+
+def test_drive_cache_api_store_and_ux_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from colab_studio import prepare as prepare_mod
+    from colab_studio.drive_cache import DriveCacheStore, scan_drive_via_api
+
+    # 1) HTML UX & security invariants: zero inline onclick=, zero blocking confirm()/prompt()
+    html_src = (REPO_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    assert "onclick=" not in html_src
+    assert "confirm(" not in html_src
+    assert "prompt(" not in html_src
+    assert 'id="startMachineDialog"' in html_src
+    assert 'id="stopMachineDialog"' in html_src
+
+    # 2) Direct Google Drive REST API scanner with MockTransport (current.json -> revisions -> .cws_manifest.json)
+    def drive_handler(req: httpx.Request) -> httpx.Response:
+        q = req.url.params.get("q", "")
+        if req.url.path == "/drive/v3/files":
+            if "name = 'colab-studio'" in q:
+                return httpx.Response(200, json={"files": [{"id": "root-id", "name": "colab-studio", "mimeType": "application/vnd.google-apps.folder"}]})
+            if "'root-id' in parents" in q:
+                return httpx.Response(200, json={"files": [
+                    {"id": "models-id", "name": "models", "mimeType": "application/vnd.google-apps.folder"},
+                    {"id": "ds-id", "name": "datasets", "mimeType": "application/vnd.google-apps.folder"},
+                ]})
+            if "'models-id' in parents" in q:
+                return httpx.Response(200, json={"files": [
+                    {"id": "m1-id", "name": "qwen2.5-7b", "mimeType": "application/vnd.google-apps.folder"},
+                ]})
+            if "'m1-id' in parents" in q:
+                return httpx.Response(200, json={"files": [
+                    {"id": "ptr-id", "name": "current.json", "mimeType": "application/json"},
+                    {"id": "revs-id", "name": "revisions", "mimeType": "application/vnd.google-apps.folder"},
+                ]})
+            if "'revs-id' in parents" in q:
+                return httpx.Response(200, json={"files": [
+                    {"id": "rev1-id", "name": "20261205T121227Z_abc", "mimeType": "application/vnd.google-apps.folder"},
+                ]})
+            if "'rev1-id' in parents" in q:
+                return httpx.Response(200, json={"files": [
+                    {"id": "mf-id", "name": ".cws_manifest.json", "mimeType": "application/json"},
+                ]})
+            if "'ds-id' in parents" in q:
+                return httpx.Response(200, json={"files": [
+                    {"id": "d1-id", "name": "demo-sft", "mimeType": "application/vnd.google-apps.folder"},
+                ]})
+        if req.url.path == "/drive/v3/files/ptr-id":
+            return httpx.Response(200, json={"revision_id": "20261205T121227Z_abc", "repo_id": "Qwen/Qwen2.5-7B-Instruct"})
+        if req.url.path == "/drive/v3/files/mf-id":
+            return httpx.Response(200, json={
+                "revision_id": "20261205T121227Z_abc",
+                "repo_id": "Qwen/Qwen2.5-7B-Instruct",
+                "size_gb": 14.2,
+                "file_count": 45,
+                "files": {"config.json": {"size": 100, "sha256": "abc"}},
+            })
+        return httpx.Response(200, json={"files": []})
+
+    scanned = scan_drive_via_api("fake-token", "colab-studio", transport=httpx.MockTransport(drive_handler))
+    assert scanned["ok"] is True
+    assert len(scanned["models"]) == 1
+    assert scanned["models"][0]["key"] == "qwen2.5-7b"
+    assert scanned["models"][0]["ready"] is True
+    assert scanned["models"][0]["size_gb"] == 14.2
+    assert scanned["datasets"][0]["name"] == "demo-sft"
+
+    # 3) Persistent DriveCacheStore + /api/v1/drive/cache/refresh + /api/v1/overview integration
+    store = DriveCacheStore(tmp_path / "store")
+    (tmp_path / "store").mkdir(parents=True, exist_ok=True)
+    assert store.load()["scanned"] is False
+    store.upsert_model(
+        model_key="pony-v7",
+        repo_id="purplesmartai/pony-v7-base",
+        drive_path="/content/workstation/mydrive/colab-studio/models/pony-v7",
+        manifest={"size_gb": 14.0, "file_count": 12},
+    )
+    loaded = store.load()
+    assert loaded["scanned"] is True
+    assert loaded["models"][0]["key"] == "pony-v7"
+
+    class _FakeDriveClient:
+        def ensure_drive_ready(self) -> None:
+            return None
+
+        def drive_access_token(self) -> str:
+            return "fake-token"
+
+    monkeypatch.setattr(
+        prepare_mod,
+        "scan_drive_via_api",
+        lambda token, root, **kw: scan_drive_via_api(token, root, transport=httpx.MockTransport(drive_handler), **kw),
+    )
+    models_copy = tmp_path / "models.yaml"
+    models_copy.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    app = create_app(
+        remote_url="http://remote.test",
+        output_dir=tmp_path / "outputs",
+        models_file=models_copy,
+        state_dir=tmp_path / "web_state",
+        colab_client=_FakeDriveClient(),  # type: ignore[arg-type]
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/v1/drive/cache").json()["scanned"] is False
+        refreshed = client.post("/api/v1/drive/cache/refresh")
+        assert refreshed.status_code == 200
+        body = refreshed.json()
+        assert body["scanned"] is True
+        assert body["models"][0]["key"] == "qwen2.5-7b"
+        ov = client.get("/api/v1/overview").json()
+        assert ov["drive_cache"]["scanned"] is True
+        assert ov["drive_cache"]["models"][0]["key"] == "qwen2.5-7b"
+
+        # H3: gpu-check predicts anti-burn pre-download requirement before submit
+        chk_32b = client.get("/api/v1/models/qwen2.5-32b/gpu-check?gpu=G4&use_drive_cache=true").json()
+        assert chk_32b["cache_status"] == "missing"
+        assert chk_32b["needs_pre_download"] is True
+        chk_7b = client.get("/api/v1/models/qwen2.5-7b/gpu-check?gpu=L4&use_drive_cache=true").json()
+        assert chk_7b["cache_status"] == "ready"
+        assert chk_7b["needs_pre_download"] is False
+
+        # L2: POST /api/v1/models refuses silent overwrite of existing/built-in models unless ?overwrite=true
+        dup_resp = client.post(
+            "/api/v1/models",
+            json={
+                "key": "pony-v7",
+                "name": "Hijacked",
+                "repo_id": "evil/repo",
+                "capability": "image",
+                "runtime": "diffusers_auraflow",
+                "recommended_gpu": "L4",
+                "min_vram_gb": 16,
+                "disk_gb": 14,
+            },
+        )
+        assert dup_resp.status_code == 409
+
+
+def test_review_regressions_cancellation_isolation_pagination_and_cli_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as json_mod
+    import threading
+    import time
+    from typing import Any
+
+    from colab_studio import cli as cli_mod
+    from colab_studio import prepare as prepare_mod
+    from colab_studio.colab_cli import ColabCLIError, SessionInfo, TaskCancelledError
+    from colab_studio.config import load_settings
+    from colab_studio.drive_cache import DriveCacheStore, scan_drive_via_api
+    from colab_studio.jobs import LocalTaskManager
+    from colab_studio.meter import BillingMeter
+    from colab_studio.prepare import WorkstationManager
+    from colab_studio.registry import ModelRegistry, ModelSpec
+    from colab_studio.tunnel import TunnelManager
+
+    # ── B1 & B2: LocalTaskManager status semantics ──
+    tm = LocalTaskManager()
+    # B1: cancel arrives AFTER operation already succeeded -> stays succeeded, never lies as cancelled
+    t_late = tm.submit_managed(
+        "machine_up",
+        "late cancel",
+        lambda h: (h.cancel_event.set(), {"created": True})[1],
+        cancellable=True,
+    )
+    for _ in range(50):
+        cur = tm.get(t_late["id"])
+        if cur["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert cur["status"] == "succeeded"
+    assert cur["meta"].get("cancel_arrived_late") is True
+
+    # B2: rollback/cleanup failure while cancel_event is set -> status=failed (NOT cancelled) + logged!
+    def _fail_cleanup(h: Any) -> Any:
+        h.cancel_event.set()
+        raise ColabCLIError("停费未确认：实例仍在计费")
+
+    t_fail = tm.submit_managed("machine_up", "cleanup fail", _fail_cleanup, cancellable=True)
+    for _ in range(50):
+        cur_f = tm.get(t_fail["id"])
+        if cur_f["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert cur_f["status"] == "failed"
+    assert any("停费未确认" in line for line in cur_f["logs"])
+
+    # Clean TaskCancelledError -> status=cancelled
+    t_can = tm.submit_managed(
+        "machine_up",
+        "clean cancel",
+        lambda h: (_ for _ in ()).throw(TaskCancelledError("已安全取消")),
+        cancellable=True,
+    )
+    for _ in range(50):
+        cur_c = tm.get(t_can["id"])
+        if cur_c["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert cur_c["status"] == "cancelled"
+
+    # ── B1 & H2 & M7 & M8: start_machine / deploy_model / download_model ──
+    stopped_eps: list[str] = []
+    ssh_scripts: list[str] = []
+
+    class _CancelClient:
+        def __init__(self, *, created: bool = True, exists: bool = True, endpoint: str = "ep-1") -> None:
+            self.created = created
+            self.exists = exists
+            self.endpoint = endpoint
+
+        def ensure_drive_ready(self) -> None:
+            return None
+
+        def usage(self) -> Any:
+            return type("U", (), {"balance_ccu": 100.0, "rate_ccu_per_hour": 0.0})()
+
+        def inspect_session(self, session: str) -> SessionInfo:
+            if not self.exists:
+                return SessionInfo(name=session, exists=False)
+            return SessionInfo(name=session, exists=True, endpoint=self.endpoint, hardware="T4")
+
+        def ensure_session(
+            self,
+            session: str,
+            gpu: str = "CPU",
+            *,
+            on_locked: Any = None,
+            cancel_event: threading.Event | None = None,
+            reuse_only: bool = False,
+            expected_endpoint: str = "",
+        ) -> tuple[SessionInfo, bool]:
+            if reuse_only and not self.exists:
+                raise ColabCLIError(f"要复用的机器 '{session}' 已不存在")
+            if expected_endpoint and self.endpoint != expected_endpoint:
+                raise ColabCLIError("实例已变更")
+            info = SessionInfo(name=session, exists=True, endpoint=self.endpoint, hardware=gpu)
+            if on_locked:
+                on_locked(info, self.created)
+            return info, self.created
+
+        def mount_drive(self, session: str, *, readonly: bool = False, cancel_event: threading.Event | None = None) -> dict[str, Any]:
+            if cancel_event is not None:
+                cancel_event.set()
+            return {"mount_path": "/content/workstation/mydrive"}
+
+        def exec_python(self, session: str, code: str, *, timeout: float = 60, cancel_event: threading.Event | None = None) -> Any:
+            return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+        def upload(self, session: str, local_path: Path, remote_path: str, *, cancel_event: threading.Event | None = None) -> str:
+            return ""
+
+        def install_packages(self, session: str, pkgs: Any, *, cancel_event: threading.Event | None = None) -> str:
+            return ""
+
+        def ssh_run(
+            self,
+            session: str,
+            script: str,
+            *,
+            args: tuple[str, ...] = (),
+            timeout: float = 300,
+            check: bool = True,
+            cancel_event: threading.Event | None = None,
+        ) -> Any:
+            ssh_scripts.append(script)
+            if "download" in script:
+                return type(
+                    "P",
+                    (),
+                    {
+                        "stdout": f'CWS_JSON_START\n{json_mod.dumps({"ok": True, "manifest": {"repo_id": "Qwen/Qwen2.5-7B-Instruct", "files": {"a": 1}, "size_gb": 14.2}})}\nCWS_JSON_END',
+                        "stderr": "",
+                        "returncode": 0,
+                    },
+                )
+            return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+        def stop_session(self, session: str, **kwargs: Any) -> dict[str, Any]:
+            stopped_eps.append(str(kwargs.get("only_if_endpoint") or ""))
+            return {"session": session, "endpoint": self.endpoint, "endpoint_verified_gone": True, "remaining_sessions": []}
+
+    cfg = load_settings(state_dir=tmp_path / "ws_state", output_dir=tmp_path / "ws_out")
+    cfg.ensure_local_dirs()
+    models_file = tmp_path / "ws_models.yaml"
+    models_file.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    reg = ModelRegistry(models_file)
+    reg.upsert(
+        ModelSpec(
+            key="qwen2.5-7b-my-lora",
+            name="Qwen 7B LoRA",
+            capability="chat",
+            repo_id="Qwen/Qwen2.5-7B-Instruct",
+            runtime="transformers",
+            recommended_gpu="L4",
+            min_vram_gb=16,
+            disk_gb=15,
+            base_model_key="qwen2.5-7b",
+            lora_path="job_1",
+        )
+    )
+    cli_b1 = _CancelClient(created=True, exists=True, endpoint="ep-b1")
+    ws_b1 = WorkstationManager(cfg, reg, cli_b1, BillingMeter(cfg.state_dir), TunnelManager(cfg, cli_b1))  # type: ignore[arg-type]
+    ev_b1 = threading.Event()
+    with pytest.raises(TaskCancelledError):
+        ws_b1.start_machine(session="gpu-t4-b1", gpu="T4", mount_drive=True, cancel_event=ev_b1)
+    assert "ep-b1" in stopped_eps
+
+    # M7: reuse_only refuses missing session instead of silently creating a new GPU
+    cli_m7 = _CancelClient(created=False, exists=False, endpoint="")
+    ws_m7 = WorkstationManager(cfg, reg, cli_m7, BillingMeter(cfg.state_dir), TunnelManager(cfg, cli_m7))  # type: ignore[arg-type]
+    with pytest.raises(ColabCLIError, match="已不存在"):
+        ws_m7.deploy_model("qwen2.5-7b", session="gone-gpu", gpu="T4", reuse_only=True)
+
+    # M8: downloading a derived LoRA model downloads & upserts its base_model_key!
+    cli_m8 = _CancelClient(created=False, exists=True, endpoint="ep-cpu")
+    ws_m8 = WorkstationManager(cfg, reg, cli_m8, BillingMeter(cfg.state_dir), TunnelManager(cfg, cli_m8))  # type: ignore[arg-type]
+    dl_res = ws_m8.download_model("qwen2.5-7b-my-lora", allow_gpu_download=True)
+    assert dl_res["model_key"] == "qwen2.5-7b"
+    assert dl_res["drive_path"].endswith("/qwen2.5-7b")
+
+    # H2: cancelling a reused-GPU deploy after runner launch stops ONLY that runner instance and keeps the GPU alive!
+    stopped_eps.clear()
+    ssh_scripts.clear()
+    ev_h2 = threading.Event()
+
+    class _ReuseCancelClient(_CancelClient):
+        def mount_drive(self, session: str, *, readonly: bool = False, cancel_event: threading.Event | None = None) -> dict[str, Any]:
+            return {"mount_path": "/content/workstation/mydrive"}
+
+        def ssh_run(
+            self,
+            session: str,
+            script: str,
+            *,
+            args: tuple[str, ...] = (),
+            timeout: float = 300,
+            check: bool = True,
+            cancel_event: threading.Event | None = None,
+        ) -> Any:
+            ssh_scripts.append(script)
+            if "SERVER_INSTANCE_ID" in script:
+                ev_h2.set()
+            return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    cli_h2 = _ReuseCancelClient(created=False, exists=True, endpoint="ep-reuse")
+    ws_h2 = WorkstationManager(cfg, reg, cli_h2, BillingMeter(cfg.state_dir), TunnelManager(cfg, cli_h2))  # type: ignore[arg-type]
+    with pytest.raises(TaskCancelledError):
+        ws_h2.deploy_model(
+            "qwen2.5-7b",
+            session="reuse-t4",
+            gpu="T4",
+            use_drive_cache=False,
+            start_tunnel=False,
+            wait_ready=True,
+            reuse_only=True,
+            expected_endpoint="ep-reuse",
+            cancel_event=ev_h2,
+        )
+    assert any("server.instance_id" in s and "TARGET_ID" in s for s in ssh_scripts)
+    assert not any(ep == "ep-reuse" for ep in stopped_eps)
+
+    # ── H4, M1, M2, M3, M10: DriveCacheStore + scan_drive_via_api ──
+    store_dir = tmp_path / "iso_store"
+    store_dir.mkdir(parents=True, exist_ok=True)
+    store = DriveCacheStore(store_dir)
+    v0 = store.current_version()
+    store.upsert_model(
+        model_key="qwen2.5-7b",
+        repo_id="Qwen/Qwen2.5-7B-Instruct",
+        drive_path="MyDrive/colab-studio/models/qwen2.5-7b",
+        manifest={"files": {"w.bin": 1}, "size_gb": 14.2},
+        drive_root="MyDrive/colab-studio",
+        account_fingerprint="acct_aaa",
+    )
+    # H4: different account / unauthorized / different drive_root cannot see Account A cache
+    assert store.load(expected_drive_root="MyDrive/colab-studio", expected_account_fingerprint="acct_aaa")["scanned"] is True
+    assert store.load(expected_drive_root="MyDrive/colab-studio", expected_account_fingerprint="acct_bbb")["scanned"] is False
+    assert store.load(expected_drive_root="MyDrive/colab-studio", expected_account_fingerprint="")["scanned"] is False
+    assert store.load(expected_drive_root="MyDrive/other-root", expected_account_fingerprint="acct_aaa")["scanned"] is False
+
+    # M3: older full scan starting at base_version=v0 does NOT clobber newer upsert_model!
+    # M2: transient error on qwen2.5-7b preserves prior ready entry as stale=True!
+    saved_after = store.save(
+        {
+            "drive_root": "MyDrive/colab-studio",
+            "models": [{"key": "qwen2.5-7b", "ready": False, "status": "error", "scan_error": "HTTP 403"}],
+            "datasets": [],
+            "checkpoints": [],
+        },
+        base_version=v0,
+        account_fingerprint="acct_aaa",
+    )
+    m_entry = next(m for m in saved_after["models"] if m["key"] == "qwen2.5-7b")
+    assert m_entry["ready"] is True
+
+    # M10: symlink refusal + unknown field stripping
+    evil_target = tmp_path / "secret.json"
+    evil_target.write_text('{"scanned": true, "leaked_secret": "xyz"}', encoding="utf-8")
+    sym_dir = tmp_path / "sym_store"
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    (sym_dir / "drive_cache.json").symlink_to(evil_target)
+    sym_store = DriveCacheStore(sym_dir)
+    assert sym_store.load()["scanned"] is False
+    assert "leaked_secret" not in sym_store.load()
+
+    # M1 (pagination) + M2 (strict files check + mismatch + 403 error) + H5 (checkpoints size_mb)
+    def paged_drive_handler(req: httpx.Request) -> httpx.Response:
+        q = req.url.params.get("q", "")
+        pt = req.url.params.get("pageToken", "")
+        if req.url.path == "/drive/v3/files":
+            if "name = 'colab-studio'" in q:
+                return httpx.Response(200, json={"files": [{"id": "root", "name": "colab-studio", "mimeType": "application/vnd.google-apps.folder"}]})
+            if "'root' in parents" in q:
+                return httpx.Response(200, json={"files": [
+                    {"id": "m-dir", "name": "models", "mimeType": "application/vnd.google-apps.folder"},
+                    {"id": "c-dir", "name": "checkpoints", "mimeType": "application/vnd.google-apps.folder"},
+                ]})
+            if "'m-dir' in parents" in q:
+                if not pt:
+                    return httpx.Response(200, json={
+                        "nextPageToken": "page2",
+                        "files": [{"id": "m1", "name": "pony-v7", "mimeType": "application/vnd.google-apps.folder"}],
+                    })
+                return httpx.Response(200, json={
+                    "files": [
+                        {"id": "m2", "name": "qwen2.5-7b", "mimeType": "application/vnd.google-apps.folder"},
+                        {"id": "m3", "name": "sdxl-base", "mimeType": "application/vnd.google-apps.folder"},
+                    ],
+                })
+            if "'m1' in parents" in q:
+                return httpx.Response(200, json={"files": [{"id": "mf1", "name": ".cws_manifest.json"}]})
+            if "'m2' in parents" in q:
+                return httpx.Response(200, json={"files": [{"id": "mf2", "name": ".cws_manifest.json"}]})
+            if "'m3' in parents" in q:
+                return httpx.Response(200, json={"files": [{"id": "mf3", "name": ".cws_manifest.json"}]})
+            if "'c-dir' in parents" in q:
+                return httpx.Response(200, json={"files": [{"id": "ck1", "name": "job_lora_1", "mimeType": "application/vnd.google-apps.folder"}]})
+            if "'ck1' in parents" in q:
+                return httpx.Response(200, json={"files": [{"id": "f1", "name": "adapter.safetensors", "size": str(5 * 1024 * 1024)}]})
+        if req.url.path == "/drive/v3/files/mf1":
+            # file_count without files map -> must NOT be marked ready!
+            return httpx.Response(200, json={"repo_id": "purplesmartai/pony-v7-base", "file_count": 10})
+        if req.url.path == "/drive/v3/files/mf2":
+            # repo mismatch -> mismatch!
+            return httpx.Response(200, json={"repo_id": "Wrong/Repo", "files": {"a": 1}})
+        if req.url.path == "/drive/v3/files/mf3":
+            return httpx.Response(403, json={"error": "forbidden"})
+        return httpx.Response(200, json={"files": []})
+
+    paged = scan_drive_via_api(
+        "tok",
+        "colab-studio",
+        expected_models={"qwen2.5-7b": ("Qwen/Qwen2.5-7B-Instruct", "")},
+        transport=httpx.MockTransport(paged_drive_handler),
+    )
+    by_key = {m["key"]: m for m in paged["models"]}
+    assert set(by_key.keys()) == {"pony-v7", "qwen2.5-7b", "sdxl-base"}
+    assert by_key["pony-v7"]["ready"] is False
+    assert by_key["qwen2.5-7b"]["status"] == "mismatch" and by_key["qwen2.5-7b"]["ready"] is False
+    assert by_key["sdxl-base"]["status"] == "error" and paged["partial_error"] is True
+    assert paged["checkpoints"][0]["job_id"] == "job_lora_1"
+    assert paged["checkpoints"][0]["size_mb"] == 5.0
+
+    # H5: CLI `cws model cache` & `--json` succeed with non-empty checkpoints (including size_mb=None)
+    monkeypatch.setattr(
+        WorkstationManager,
+        "scan_drive_cache",
+        lambda self, **kw: {
+            "ok": True,
+            "drive_root": "MyDrive/colab-studio",
+            "models": [],
+            "datasets": [{"name": "ds1", "size_mb": None}],
+            "checkpoints": [{"job_id": "job_none", "size_mb": None}, {"job_id": "job_5m", "size_mb": 5.0}],
+        },
+    )
+    assert cli_mod.run_cli(["model", "cache"], settings=cfg) == 0
+    assert cli_mod.run_cli(["model", "cache", "--json"], settings=cfg) == 0
+
+    # ── Round 2 regressions: M10 non-list JSON, M3 older full scan vs newer full scan, H3 full_scan flag, B1 release failure, H2 cleanup rc!=0, H3 require_cpu ──
+    corrupt_dir = tmp_path / "corrupt_store"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "drive_cache.json").write_text(
+        '{"scanned": true, "models": 123, "datasets": 456, "checkpoints": 789}', encoding="utf-8"
+    )
+    c_loaded = DriveCacheStore(corrupt_dir).load()
+    assert c_loaded["models"] == [] and c_loaded["datasets"] == [] and c_loaded["checkpoints"] == []
+
+    # M3: two concurrent full scans via begin_full_scan() -> LATER-started scan ALWAYS wins in BOTH completion orders!
+    m3_dir = tmp_path / "m3_store"
+    m3_dir.mkdir(parents=True, exist_ok=True)
+    m3_store = DriveCacheStore(m3_dir)
+    # Order A: scan2 (newer) commits first, scan1 (older) commits second -> scan2 stays!
+    s1, v1 = m3_store.begin_full_scan()
+    s2, v2 = m3_store.begin_full_scan()
+    m3_store.save(
+        {"drive_root": "MyDrive/colab-studio", "models": [], "datasets": [{"name": "scan2_ds"}], "checkpoints": []},
+        base_version=v2,
+        scan_seq=s2,
+        account_fingerprint="acct1",
+    )
+    after_old = m3_store.save(
+        {"drive_root": "MyDrive/colab-studio", "models": [], "datasets": [{"name": "scan1_ds"}], "checkpoints": []},
+        base_version=v1,
+        scan_seq=s1,
+        account_fingerprint="acct1",
+    )
+    assert [d["name"] for d in after_old["datasets"]] == ["scan2_ds"]
+    # Order B: scan3 (older) commits first, scan4 (newer) commits second -> scan4 wins!
+    s3, v3 = m3_store.begin_full_scan()
+    s4, v4 = m3_store.begin_full_scan()
+    m3_store.save(
+        {"drive_root": "MyDrive/colab-studio", "models": [], "datasets": [{"name": "scan3_ds"}], "checkpoints": []},
+        base_version=v3,
+        scan_seq=s3,
+        account_fingerprint="acct1",
+    )
+    after_new = m3_store.save(
+        {"drive_root": "MyDrive/colab-studio", "models": [], "datasets": [{"name": "scan4_ds"}], "checkpoints": []},
+        base_version=v4,
+        scan_seq=s4,
+        account_fingerprint="acct1",
+    )
+    assert [d["name"] for d in after_new["datasets"]] == ["scan4_ds"]
+
+    # H3/M2: dataset-only upsert must keep full_scan=False so models aren't falsely marked missing
+    ds_only_dir = tmp_path / "ds_only_store"
+    ds_only_dir.mkdir(parents=True, exist_ok=True)
+    ds_store = DriveCacheStore(ds_only_dir)
+    ds_snap = ds_store.upsert_dataset(
+        name="my_ds",
+        drive_path="MyDrive/colab-studio/datasets/my_ds",
+        drive_root="MyDrive/colab-studio",
+        account_fingerprint="acct1",
+    )
+    assert ds_snap["full_scan"] is False
+
+    # H2: runner stop SSH returning rc=255 MUST raise ColabCLIError (NOT silently mark cancelled)
+    class _FailCleanupClient(_ReuseCancelClient):
+        def ssh_run(
+            self,
+            session: str,
+            script: str,
+            *,
+            args: tuple[str, ...] = (),
+            timeout: float = 300,
+            check: bool = True,
+            cancel_event: threading.Event | None = None,
+        ) -> Any:
+            if "TARGET_ID" in script:
+                return type("P", (), {"stdout": "", "stderr": "ssh connection lost", "returncode": 255})()
+            return super().ssh_run(session, script, args=args, timeout=timeout, check=check, cancel_event=cancel_event)
+
+    ev_h2_fail = threading.Event()
+    cli_h2_fail = _FailCleanupClient(created=False, exists=True, endpoint="ep-reuse2")
+
+    def _set_ev_on_launch(
+        session: str,
+        script: str,
+        *,
+        args: tuple[str, ...] = (),
+        timeout: float = 300,
+        check: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> Any:
+        if "TARGET_ID" in script:
+            return type("P", (), {"stdout": "", "stderr": "ssh connection lost", "returncode": 255})()
+        if "SERVER_INSTANCE_ID" in script:
+            ev_h2_fail.set()
+        return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    cli_h2_fail.ssh_run = _set_ev_on_launch  # type: ignore[method-assign]
+    ws_h2_fail = WorkstationManager(cfg, reg, cli_h2_fail, BillingMeter(cfg.state_dir), TunnelManager(cfg, cli_h2_fail))  # type: ignore[arg-type]
+    with pytest.raises(ColabCLIError, match="清理未确认完成") as fail_info:
+        ws_h2_fail.deploy_model(
+            "qwen2.5-7b",
+            session="reuse-t4-2",
+            gpu="T4",
+            use_drive_cache=False,
+            start_tunnel=False,
+            wait_ready=True,
+            reuse_only=True,
+            expected_endpoint="ep-reuse2",
+            cancel_event=ev_h2_fail,
+        )
+    assert not isinstance(fail_info.value, TaskCancelledError)
+
+    # B1: OSError during leases.release() inside start_machine STILL rolls back newly created GPU
+    stopped_eps.clear()
+    cli_b1_rel = _CancelClient(created=True, exists=True, endpoint="ep-rel-fail")
+    cli_b1_rel.mount_drive = lambda session, **kw: {"mount_path": "/content/workstation/mydrive"}  # type: ignore[method-assign]
+    ws_b1_rel = WorkstationManager(cfg, reg, cli_b1_rel, BillingMeter(cfg.state_dir), TunnelManager(cfg, cli_b1_rel))  # type: ignore[arg-type]
+    monkeypatch.setattr(ws_b1_rel.leases, "release", lambda ep, lid: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        ws_b1_rel.start_machine(session="gpu-rel-fail", gpu="T4", mount_drive=True)
+    assert "ep-rel-fail" in stopped_eps
+
+    # H3: require_cpu=True auto-picks a free CPU session when default prep_session is a paid T4!
+    class _PaidPrepClient(_CancelClient):
+        def inspect_session(self, session: str) -> SessionInfo:
+            if session == cfg.prep_session:
+                return SessionInfo(name=session, exists=True, endpoint="ep-paid-t4", hardware="T4")
+            return SessionInfo(name=session, exists=False)
+
+        def mount_drive(self, session: str, *, readonly: bool = False, cancel_event: threading.Event | None = None) -> dict[str, Any]:
+            return {"mount_path": "/content/workstation/mydrive"}
+
+    cli_cpu = _PaidPrepClient(created=True, exists=True, endpoint="ep-free-cpu")
+    ws_cpu = WorkstationManager(cfg, reg, cli_cpu, BillingMeter(cfg.state_dir), TunnelManager(cfg, cli_cpu))  # type: ignore[arg-type]
+    dl_free = ws_cpu.download_model("qwen2.5-7b", require_cpu=True)
+    assert dl_free["session"] != cfg.prep_session
+    assert dl_free["session"].endswith("-cpu")
+
+    # Round 3 regressions:
+    # 1) H2a: reused tunnel (reused=True) MUST NOT be stopped when deploy cancels!
+    # 2) H2b: cancel BEFORE LAUNCH_RUNNER_BASH completes MUST NOT delete healthy prev deployment record!
+    tunnel_stops: list[Any] = []
+
+    class _FakeReusedTunnel:
+        def status(self) -> dict[str, Any]:
+            return {"running": False, "listening": False}
+
+        def start(self, session: str, **kw: Any) -> dict[str, Any]:
+            return {"pid": 4242, "session": session, "local_port": 8000, "reused": True}
+
+        def stop(self, **kw: Any) -> dict[str, Any]:
+            tunnel_stops.append(kw)
+            return {"stopped": True}
+
+    ws_r3 = WorkstationManager(cfg, reg, cli_h2, BillingMeter(cfg.state_dir), _FakeReusedTunnel())  # type: ignore[arg-type]
+    ws_r3.save_deployment_state({"session": "reuse-t4", "endpoint": "ep-reuse", "instance_id": "healthy-prev-id"})
+
+    ev_pre_launch = threading.Event()
+
+    def _cancel_before_launch(session: str, script: str, **kw: Any) -> Any:
+        if "SERVER_INSTANCE_ID" in script:
+            ev_pre_launch.set()
+            raise TaskCancelledError("cancelled before remote launch")
+        return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    cli_pre = _ReuseCancelClient(created=False, exists=True, endpoint="ep-reuse")
+    cli_pre.ssh_run = _cancel_before_launch  # type: ignore[method-assign]
+    ws_pre = WorkstationManager(cfg, reg, cli_pre, BillingMeter(cfg.state_dir), _FakeReusedTunnel())  # type: ignore[arg-type]
+    with pytest.raises(TaskCancelledError):
+        ws_pre.deploy_model(
+            "qwen2.5-7b",
+            session="reuse-t4",
+            gpu="T4",
+            use_drive_cache=False,
+            start_tunnel=True,
+            reuse_only=True,
+            expected_endpoint="ep-reuse",
+            cancel_event=ev_pre_launch,
+        )
+    # Healthy previous deployment MUST remain intact!
+    assert (ws_pre.load_deployment_state() or {}).get("instance_id") == "healthy-prev-id"
+
+    # Reused tunnel MUST NOT be stopped on cancel during health check!
+    ev_tun = threading.Event()
+    cli_tun = _ReuseCancelClient(created=False, exists=True, endpoint="ep-reuse")
+    cli_tun.ssh_run = lambda session, script, **kw: type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()  # type: ignore[method-assign]
+    ws_tun = WorkstationManager(
+        cfg,
+        reg,
+        cli_tun,  # type: ignore[arg-type]
+        BillingMeter(cfg.state_dir),
+        _FakeReusedTunnel(),  # type: ignore[arg-type]
+        health_verifier=lambda port, iid: (_ for _ in ()).throw(TaskCancelledError("cancelled during wait")),
+    )
+    tunnel_stops.clear()
+    with pytest.raises(TaskCancelledError):
+        ws_tun.deploy_model(
+            "qwen2.5-7b",
+            session="reuse-t4",
+            gpu="T4",
+            use_drive_cache=False,
+            start_tunnel=True,
+            reuse_only=True,
+            expected_endpoint="ep-reuse",
+            cancel_event=ev_tun,
+        )
+    assert tunnel_stops == []
+
+    # 3) H3: Cached v1 while model spec requires v2 -> fail fast BEFORE start_machine (0 CCU)!
+    reg.upsert(
+        ModelSpec(
+            key="qwen2.5-32b",
+            name="Qwen2.5-32B v2",
+            capability="chat",
+            repo_id="Qwen/Qwen2.5-32B-Instruct",
+            revision="v2",
+            runtime="vllm",
+            recommended_gpu="G4",
+            min_vram_gb=68,
+            disk_gb=65,
+        ),
+        overwrite=True,
+    )
+    started_g4: list[str] = []
+    ws_rev = WorkstationManager(cfg, reg, cli_tun, BillingMeter(cfg.state_dir), _FakeReusedTunnel())  # type: ignore[arg-type]
+    ws_rev.drive_cache.save(
+        {
+            "drive_root": ws_rev.drive_scope_root(),
+            "models": [
+                {
+                    "key": "qwen2.5-32b",
+                    "ready": True,
+                    "repo_id": "Qwen/Qwen2.5-32B-Instruct",
+                    "revision": "v1",
+                    "size_gb": 65.0,
+                }
+            ],
+            "datasets": [],
+            "checkpoints": [],
+        },
+        account_fingerprint=None,
+    )
+    monkeypatch.setattr(ws_rev, "start_machine", lambda **kw: started_g4.append("CALLED"))
+    with pytest.raises(ColabCLIError, match="revision_mismatch"):
+        ws_rev.deploy_model("qwen2.5-32b", gpu="G4", use_drive_cache=True)
+    assert started_g4 == []
+
+    # Round 4 regressions:
+    # 1) Reverting config back to v1 on a previously-mismatch v1 snapshot entry dynamically restores "ready"!
+    from colab_studio.drive_cache import match_cached_model_entry
+
+    st_back, _ = match_cached_model_entry(
+        {"key": "qwen2.5-32b", "ready": False, "status": "mismatch", "repo_id": "Qwen/Qwen2.5-32B-Instruct", "revision": "v1"},
+        expected_repo="Qwen/Qwen2.5-32B-Instruct",
+        expected_revision="v1",
+    )
+    assert st_back == "ready"
+
+    # 2) Cross-account out-of-order scans: Account A starts first, Account B commits second (even with partial_error=True!),
+    # stale A arrives last -> disk keeps Account B AND A's caller gets A's own data (NEVER Account B's data!).
+    s_a, v_a = m3_store.begin_full_scan()
+    s_b, v_b = m3_store.begin_full_scan()
+    m3_store.save(
+        {"drive_root": "MyDrive/colab-studio", "partial_error": True, "models": [], "datasets": [{"name": "b_ds"}], "checkpoints": []},
+        base_version=v_b,
+        scan_seq=s_b,
+        account_fingerprint="acct_B",
+        full_scan=False,
+    )
+    ret_a = m3_store.save(
+        {"drive_root": "MyDrive/colab-studio", "models": [], "datasets": [{"name": "a_ds"}], "checkpoints": []},
+        base_version=v_a,
+        scan_seq=s_a,
+        account_fingerprint="acct_A",
+    )
+    assert ret_a["account_fingerprint"] == "acct_A"
+    assert [d["name"] for d in ret_a["datasets"]] == ["a_ds"]
+    loaded_b = m3_store.load(expected_drive_root="MyDrive/colab-studio", expected_account_fingerprint="acct_B")
+    assert loaded_b["scanned"] is True and [d["name"] for d in loaded_b["datasets"]] == ["b_ds"]
+
+    # 3) Legacy extension (empty fingerprint -> non-persisted live scan) STILL blocks G4 before start_machine!
+    class _LegacyExtClient(_CancelClient):
+        def drive_token_and_account(self) -> tuple[str, str]:
+            return "legacy-tok", ""
+
+        def drive_account_fingerprint(self, *, force_refresh: bool = False) -> str:
+            return "acct_legacy"
+
+    cli_leg = _LegacyExtClient(created=False, exists=True, endpoint="ep-leg")
+    ws_leg = WorkstationManager(cfg, reg, cli_leg, BillingMeter(cfg.state_dir), _FakeReusedTunnel())  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        prepare_mod,
+        "scan_drive_via_api",
+        lambda token, root, **kw: {
+            "ok": True,
+            "source": "drive_api",
+            "drive_root": f"MyDrive/{root}",
+            "drive_exists": True,
+            "partial_error": False,
+            "truncated": False,
+            "models": [],
+            "datasets": [],
+            "checkpoints": [],
+        },
+    )
+    started_leg: list[str] = []
+    monkeypatch.setattr(ws_leg, "start_machine", lambda **kw: started_leg.append("CALLED"))
+    with pytest.raises(ColabCLIError, match="已提前拦截"):
+        ws_leg.deploy_model("qwen2.5-32b", gpu="G4", use_drive_cache=True)
+    assert started_leg == []
+
+    # 4) Old runner died & new runner crashed during LAUNCH_RUNNER_BASH -> dead prev_instance_id IS cleared!
+    ws_crash = WorkstationManager(cfg, reg, cli_pre, BillingMeter(cfg.state_dir), _FakeReusedTunnel())  # type: ignore[arg-type]
+    ws_crash.save_deployment_state({"session": "reuse-t4", "endpoint": "ep-reuse", "instance_id": "dead-prev-id"})
+
+    def _crash_after_killing_old(session: str, script: str, **kw: Any) -> Any:
+        if "SERVER_INSTANCE_ID" in script:
+            raise ColabCLIError("new runner exited on boot")
+        if "PREV_RUNNER_ALIVE" in script:
+            return type("P", (), {"stdout": "PREV_RUNNER_ALIVE=0\n", "stderr": "", "returncode": 0})()
+        return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    cli_pre.ssh_run = _crash_after_killing_old  # type: ignore[method-assign]
+    with pytest.raises(ColabCLIError, match="new runner exited"):
+        ws_crash.deploy_model(
+            "qwen2.5-7b",
+            session="reuse-t4",
+            gpu="T4",
+            use_drive_cache=False,
+            start_tunnel=False,
+            reuse_only=True,
+            expected_endpoint="ep-reuse",
+        )
+    assert ws_crash.load_deployment_state() is None

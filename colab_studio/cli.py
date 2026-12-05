@@ -468,17 +468,26 @@ def run_cli(argv: Sequence[str] | None = None, *, settings: Settings | None = No
                 return 0
             if args.action == "cache":
                 res = workstation.scan_drive_cache(session=args.session, auto_start_cpu=args.auto_start_cpu, log=log)
-                lines = [f"Google Drive 缓存扫描（目录: {res['drive_root']}）："]
+                if as_json:
+                    _emit(res, as_json=True)
+                    return 0
+
+                def _fmt_mb(val: Any) -> str:
+                    return f"{val}MB" if val is not None else "未统计"
+
+                lines = [f"Google Drive 缓存扫描（目录: {res.get('drive_root', 'unknown')}）："]
                 lines.append(f"  模型缓存 ({len(res.get('models', []))}):")
                 for item in res.get("models", []):
-                    lines.append(f"    - {item['key']} ({item['size_gb']}GB, ready={item['ready']}, nvme={item['staged_on_nvme']})")
+                    lines.append(
+                        f"    - {item['key']} ({item.get('size_gb', 0.0)}GB, ready={item.get('ready')}, nvme={item.get('staged_on_nvme', False)})"
+                    )
                 lines.append(f"  数据集 ({len(res.get('datasets', []))}):")
                 for item in res.get("datasets", []):
-                    lines.append(f"    - {item['name']} ({item['size_mb']}MB)")
+                    lines.append(f"    - {item['name']} ({_fmt_mb(item.get('size_mb'))})")
                 lines.append(f"  训练 LoRA 产物 ({len(res.get('checkpoints', []))}):")
                 for item in res.get("checkpoints", []):
-                    lines.append(f"    - {item['job_id']} ({item['size_mb']}MB)")
-                _emit(res, as_json=as_json, text="\n".join(lines))
+                    lines.append(f"    - {item['job_id']} ({_fmt_mb(item.get('size_mb'))})")
+                _emit(res, as_json=False, text="\n".join(lines))
                 return 0
             if args.action == "download":
                 res = workstation.download_model(

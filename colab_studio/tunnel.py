@@ -268,12 +268,31 @@ class TunnelManager:
                 "log_file": str(self.log_file),
             }
 
-    def stop(self) -> dict[str, Any]:
+    def stop(
+        self,
+        *,
+        expected_pid: int | None = None,
+        expected_session: str | None = None,
+    ) -> dict[str, Any]:
         with file_lock(self._lock_path):
             data = self._load_unlocked()
             if not data:
                 return {"stopped": True, "was_running": False, "port_released": True}
             pid = int(data.get("pid", -1))
+            if expected_pid is not None and pid != int(expected_pid):
+                return {
+                    "stopped": False,
+                    "skipped_mismatch": True,
+                    "was_running": True,
+                    "session": data.get("session"),
+                }
+            if expected_session and data.get("session") != expected_session:
+                return {
+                    "stopped": False,
+                    "skipped_mismatch": True,
+                    "was_running": True,
+                    "session": data.get("session"),
+                }
             pgid = int(data.get("pgid", pid))
             local_port = int(data.get("local_port", self.settings.remote_port))
             owner_markers = _tunnel_owner_markers(data.get("session"), local_port)

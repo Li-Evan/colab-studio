@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from colab_studio.colab_cli import TaskCancelledError
 from colab_studio.locking import redact_secrets
 
 
@@ -77,8 +78,10 @@ class LocalTaskManager:
         *,
         dedupe_key: str | None = None,
         cancellable: bool = True,
+        initial_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         cancel_event = threading.Event()
+        cleaned_meta = {k: self._scrub_value(v) for k, v in (initial_meta or {}).items()}
         with self._cond:
             if dedupe_key:
                 for existing in self._tasks.values():
@@ -96,7 +99,7 @@ class LocalTaskManager:
                 "created_at": datetime.now(UTC).isoformat(),
                 "finished_at": None,
                 "logs": [],
-                "meta": {},
+                "meta": cleaned_meta,
                 "result": None,
                 "error": None,
             }
@@ -136,26 +139,37 @@ class LocalTaskManager:
             try:
                 result = fn(handle)
                 with self._cond:
-                    entry["status"] = "cancelled" if cancel_event.is_set() else "succeeded"
+                    entry["status"] = "succeeded"
                     entry["result"] = result
+                    if cancel_event.is_set():
+                        stamp = datetime.now(UTC).strftime("%H:%M:%S")
+                        entry["meta"]["cancel_arrived_late"] = True
+                        entry["logs"].append(
+                            f"[{stamp}] 取消请求到达时任务已完成，本次结果有效（如已开启机器，请按需手动关机）。"
+                        )
+                    entry["finished_at"] = datetime.now(UTC).isoformat()
+                    self._cancel_events.pop(task_id, None)
+                    self._cond.notify_all()
+            except TaskCancelledError as exc:
+                safe_err = self._scrub(str(exc))
+                with self._cond:
+                    stamp = datetime.now(UTC).strftime("%H:%M:%S")
+                    entry["status"] = "cancelled"
+                    entry["error"] = safe_err
+                    entry["logs"].append(f"[{stamp}] 任务已取消：{safe_err}")
                     entry["finished_at"] = datetime.now(UTC).isoformat()
                     self._cancel_events.pop(task_id, None)
                     self._cond.notify_all()
             except Exception as exc:  # noqa: BLE001
                 safe_err = self._scrub(str(exc))
                 with self._cond:
-                    if cancel_event.is_set():
-                        entry["status"] = "cancelled"
-                        entry["error"] = safe_err
-                    else:
-                        entry["status"] = "failed"
-                        entry["error"] = safe_err
-                        entry["logs"].append(f"[ERROR] {type(exc).__name__}: {safe_err}")
+                    entry["status"] = "failed"
+                    entry["error"] = safe_err
+                    entry["logs"].append(f"[ERROR] {type(exc).__name__}: {safe_err}")
                     entry["finished_at"] = datetime.now(UTC).isoformat()
                     self._cancel_events.pop(task_id, None)
                     self._cond.notify_all()
-                if not cancel_event.is_set():
-                    print(self._scrub(traceback.format_exc()), file=sys.stderr, flush=True)
+                print(self._scrub(traceback.format_exc()), file=sys.stderr, flush=True)
 
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()

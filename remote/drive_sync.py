@@ -549,12 +549,19 @@ def cmd_stage(args: argparse.Namespace) -> None:
     )
 
 
-def _dir_stats_safe(root: Path) -> tuple[int, int]:
+def _dir_stats_safe(root: Path, *, raise_on_error: bool = False) -> tuple[int, int]:
     count = 0
     total_bytes = 0
     if not root.exists():
         return 0, 0
-    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+    walk_errors: list[OSError] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        walk_errors.append(exc)
+
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
+        if walk_errors and raise_on_error:
+            raise walk_errors[0]
         for fname in filenames:
             if fname in (MANIFEST_NAME, CURRENT_PTR_NAME):
                 continue
@@ -565,7 +572,10 @@ def _dir_stats_safe(root: Path) -> tuple[int, int]:
                 total_bytes += p.stat().st_size
                 count += 1
             except OSError:
-                pass
+                if raise_on_error:
+                    raise
+    if walk_errors and raise_on_error:
+        raise walk_errors[0]
     return count, total_bytes
 
 
@@ -574,25 +584,34 @@ def cmd_scan(args: argparse.Namespace) -> None:
     nvme_root = Path(args.nvme_root) if args.nvme_root else None
 
     models_info: list[dict[str, Any]] = []
+    partial_error = False
     models_dir = drive_root / "models"
     if models_dir.is_dir():
         for entry in sorted(models_dir.iterdir()):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
+            status = "missing"
+            scan_error: str | None = None
             try:
                 rev_dir, manifest = resolve_active_revision_dir(entry)
-                count, total_bytes = _dir_stats_safe(rev_dir)
-                ready = bool(manifest and isinstance(manifest.get("files"), dict) and count > 0)
-            except Exception:  # noqa: BLE001
+                count, total_bytes = _dir_stats_safe(rev_dir, raise_on_error=True)
+                ready = bool(manifest and isinstance(manifest.get("files"), dict) and len(manifest["files"]) > 0 and count > 0)
+                status = "ready" if ready else "missing"
+            except Exception as exc:  # noqa: BLE001
                 manifest = {}
                 count, total_bytes = 0, 0
                 ready = False
+                status = "error"
+                scan_error = str(exc)
+                partial_error = True
             staged = bool(nvme_root and (nvme_root / "models" / entry.name).exists())
             models_info.append(
                 {
                     "key": entry.name,
                     "drive_path": str(entry),
                     "ready": ready,
+                    "status": status,
+                    "scan_error": scan_error,
                     "revision_id": manifest.get("revision_id"),
                     "revision": manifest.get("revision"),
                     "file_count": count,
@@ -660,6 +679,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
             "ok": True,
             "drive_root": str(drive_root),
             "drive_exists": drive_root.parent.exists(),
+            "partial_error": partial_error,
             "models": models_info,
             "datasets": datasets_info,
             "checkpoints": checkpoints_info,

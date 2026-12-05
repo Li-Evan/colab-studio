@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -219,6 +220,7 @@ def test_stop_session_skips_when_only_if_endpoint_mismatches_and_keepalive_refco
         f"""#!/usr/bin/env bash
 case "$1" in
   status) echo "[shared] m-s-newer | Hardware: L4 | Shape: Standard | Variant: GPU | Status: IDLE" ;;
+  sessions) echo "[shared] m-s-newer | Hardware: L4 | Shape: Standard | Variant: GPU | Status: IDLE" ;;
   stop) echo "$@" >> "{stop_log}" ;;
   exec) cat >/dev/null; exit 0 ;;
 esac
@@ -874,6 +876,167 @@ esac
     client_leak = ColabClient(cfg, colab_bin=str(fake_bin_leak))
     with pytest.raises(ColabCLIError, match="m-s-leaked88"):
         client_leak.ensure_session("cws-gpu", "L4")
+
+
+def test_ensure_session_cooperative_cancel_terminates_colab_new_cleanly(tmp_path: Path) -> None:
+    import threading
+
+    from colab_studio.colab_cli import TaskCancelledError
+
+    # Case 1: `stop` explicitly finds and releases the interrupted session -> clean TaskCancelledError
+    fake_bin_ok = tmp_path / "colab_slow_new_stopped"
+    _make_exec(
+        fake_bin_ok,
+        """#!/usr/bin/env bash
+case "$1" in
+  status) echo "[colab] Session '$3' not found." ;;
+  sessions) echo "[colab] No active sessions found on server." ;;
+  new) sleep 30 ;;
+  stop) echo "Stopped session $3."; exit 0 ;;
+esac
+""",
+    )
+    cfg = load_settings(state_dir=tmp_path / "state_cancel", output_dir=tmp_path / "out_cancel")
+    client_ok = ColabClient(cfg, colab_bin=str(fake_bin_ok))
+    ev = threading.Event()
+    timer = threading.Timer(0.25, ev.set)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(TaskCancelledError):
+            client_ok.ensure_session(
+                "gpu-l4-cancel", "L4", cancel_event=ev, cancel_verify_polls=2, cancel_verify_delay=0.05
+            )
+    finally:
+        timer.cancel()
+    assert time.monotonic() - t0 < 5.0
+
+    # Case 2 (H1/B2): `stop` returns not found with EITHER exit 0 (google-colab-cli 0.8.0!) OR exit 1
+    # -> MUST warn 停费未确认 (ColabCLIError), NEVER TaskCancelledError!
+    for stop_rc in (0, 1):
+        fake_bin_unconfirmed = tmp_path / f"colab_slow_new_not_found_rc{stop_rc}"
+        _make_exec(
+            fake_bin_unconfirmed,
+            f"""#!/usr/bin/env bash
+case "$1" in
+  status) echo "[colab] Session '$3' not found." ;;
+  sessions) echo "[colab] No active sessions found on server." ;;
+  new) sleep 30 ;;
+  stop) echo "[colab] Session '$3' not found."; echo "warning: transient notice" >&2; exit {stop_rc} ;;
+esac
+""",
+        )
+        client_unc = ColabClient(cfg, colab_bin=str(fake_bin_unconfirmed))
+        ev2 = threading.Event()
+        timer2 = threading.Timer(0.2, ev2.set)
+        timer2.start()
+        try:
+            with pytest.raises(ColabCLIError, match="停费未确认") as exc_info:
+                client_unc.ensure_session(
+                    f"gpu-l4-unc-{stop_rc}", "L4", cancel_event=ev2, cancel_verify_polls=2, cancel_verify_delay=0.05
+                )
+            assert not isinstance(exc_info.value, TaskCancelledError)
+        finally:
+            timer2.cancel()
+
+    # Case 3 (M4): parent exits immediately while BOTH same-group AND detached (setsid) descendants hold stdout open
+    # -> selector-based `_run` aborts promptly without blocking on `stream.close()`!
+    fake_bin_desc = tmp_path / "colab_descendant_pipe"
+    _make_exec(
+        fake_bin_desc,
+        """#!/usr/bin/env bash
+python3 -c 'import os, time; os.setsid(); time.sleep(4)' &
+exit 0
+""",
+    )
+    client_desc = ColabClient(cfg, colab_bin=str(fake_bin_desc))
+    t_desc = time.monotonic()
+    with pytest.raises(ColabCLIError, match="超时"):
+        client_desc._run(["noop"], timeout=0.25, cancel_event=threading.Event())
+    assert time.monotonic() - t_desc < 1.5
+
+    # Case 4 (B2): stop_session with only_if_endpoint when session re-bound to new_ep while old_ep still active as [?] -> MUST raise!
+    fake_bin_rebind = tmp_path / "colab_rebind_leak"
+    _make_exec(
+        fake_bin_rebind,
+        """#!/usr/bin/env bash
+case "$1" in
+  status) echo "[gpu-x] m-s-new999 | Hardware: T4 | Status: running" ;;
+  sessions)
+    echo "[gpu-x] m-s-new999 | Hardware: T4 | Status: running"
+    echo "[?] m-s-old111 | Hardware: T4 | Status: running"
+    ;;
+  stop) echo "SHOULD NOT STOP NEW INSTANCE" >&2; exit 99 ;;
+esac
+""",
+    )
+    client_rebind = ColabClient(cfg, colab_bin=str(fake_bin_rebind))
+    with pytest.raises(ColabCLIError, match="停费未确认.*m-s-old111"):
+        client_rebind.stop_session("gpu-x", only_if_endpoint="m-s-old111")
+
+    # Case 5 (Round 5): compensating `stop` itself throws timeout -> MUST still verify sessions & raise 停费未确认!
+    stop_timeout_calls: list[str] = []
+    client_stop_to = ColabClient(cfg, colab_bin=str(fake_bin_ok))
+    orig_run = client_stop_to._run
+
+    def _run_stop_timeout(args: Any, **kw: Any) -> Any:
+        if list(args)[:1] == ["stop"]:
+            raise ColabCLIError("命令执行超时（60s）: colab stop")
+        if list(args)[:1] == ["sessions"]:
+            stop_timeout_calls.append("sessions")
+        return orig_run(args, **kw)
+
+    client_stop_to._run = _run_stop_timeout  # type: ignore[method-assign]
+    ev_st = threading.Event()
+    t_st = threading.Timer(0.2, ev_st.set)
+    t_st.start()
+    try:
+        with pytest.raises(ColabCLIError, match="停费未确认.*补偿停机命令异常"):
+            client_stop_to.ensure_session("gpu-stop-to", "L4", cancel_event=ev_st)
+    finally:
+        t_st.cancel()
+    assert len(stop_timeout_calls) >= 2
+
+
+def test_ensure_session_cancel_catches_delayed_cloud_allocation(tmp_path: Path) -> None:
+    """H1: If cloud allocation appears slightly after interrupted `colab new`, delayed grace polls MUST catch it."""
+    import threading
+
+    counter_file = tmp_path / "sess_calls.txt"
+    fake_bin = tmp_path / "colab_delayed_leak"
+    _make_exec(
+        fake_bin,
+        f"""#!/usr/bin/env bash
+case "$1" in
+  status) echo "[colab] Session '$3' not found." ;;
+  sessions)
+    n=0
+    [[ -f "{counter_file}" ]] && n=$(cat "{counter_file}")
+    n=$((n + 1))
+    echo "$n" > "{counter_file}"
+    if [[ "$n" -le 2 ]]; then
+      echo "[colab] No active sessions found on server."
+    else
+      echo "[?] m-s-delayed99 | Hardware: L4 | Status: running"
+    fi
+    ;;
+  new) sleep 30 ;;
+  stop) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
+esac
+""",
+    )
+    cfg = load_settings(state_dir=tmp_path / "state_delay", output_dir=tmp_path / "out_delay")
+    client = ColabClient(cfg, colab_bin=str(fake_bin))
+    ev = threading.Event()
+    timer = threading.Timer(0.25, ev.set)
+    timer.start()
+    try:
+        with pytest.raises(ColabCLIError, match="停费未确认.*m-s-delayed99"):
+            client.ensure_session(
+                "gpu-l4-delay", "L4", cancel_event=ev, cancel_verify_polls=3, cancel_verify_delay=0.05
+            )
+    finally:
+        timer.cancel()
 
 
 def test_drive_consent_extracts_url_strips_browser_hook_and_supports_cancel(

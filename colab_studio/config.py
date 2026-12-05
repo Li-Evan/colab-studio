@@ -61,7 +61,7 @@ GPU_CATALOG: dict[str, GpuSpec] = {
         vram_gb=15.0,
         ccu_per_hour=1.19,
         arch="Turing",
-        summary="入门低费率显卡：4-bit 小模型对话与轻量测试",
+        summary="省钱秒开：支持 Pony V7 (GGUF) 生图与 7B 量化对话",
     ),
     "L4": GpuSpec(
         name="L4",

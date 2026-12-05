@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -60,7 +61,11 @@ class ColabCLIError(RuntimeError):
     """Raised when a google-colab-cli or colab-ext invocation fails."""
 
 
-class DriveConsentCancelledError(ColabCLIError):
+class TaskCancelledError(ColabCLIError):
+    """Raised when a running Colab CLI operation is cooperatively cancelled by the user."""
+
+
+class DriveConsentCancelledError(TaskCancelledError):
     """Raised when an interactive Google Drive consent flow is cancelled by the user."""
 
 
@@ -209,6 +214,33 @@ def parse_drive_show_authorized(returncode: int, output: str) -> bool:
     return "drive" in low or "refresh_token" in low
 
 
+def parse_drive_account_fingerprint(output: str) -> str:
+    """Derive a privacy-safe 16-char hash from `colab drive show` output to isolate caches across accounts."""
+    text = (output or "").strip()
+    if not text:
+        return ""
+    identity = ""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        user_id = str(parsed.get("user_id") or "").strip()
+        email = str(parsed.get("email") or "").strip().lower()
+        account = str(parsed.get("account") or "").strip()
+        drive_account = str(parsed.get("drive_account") or "").strip()
+        store = str(parsed.get("store") or "").strip()
+        if user_id:
+            identity = f"uid:{user_id}"
+        elif email:
+            identity = f"email:{email}"
+        elif account or drive_account:
+            identity = f"acct:{account}:{drive_account}:{store}"
+    if not identity:
+        identity = f"raw:{text}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+
 def extract_google_consent_url(text: str) -> str | None:
     """Extract a strictly validated Google OAuth consent URL from `colab drive consent` output."""
     match = GOOGLE_OAUTH_URL_RE.search(text)
@@ -242,6 +274,7 @@ class ColabClient:
     def __init__(self, settings: Settings, colab_bin: str | None = None) -> None:
         self.settings = settings
         self._explicit_bin = colab_bin
+        self._drive_fp_cache: tuple[float, str] | None = None
 
     def _secrets(self) -> tuple[str, ...]:
         return (self.settings.hf_token,) if self.settings.hf_token else ()
@@ -287,24 +320,179 @@ class ColabClient:
         input_text: str | None = None,
         timeout: float | None = None,
         check: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> subprocess.CompletedProcess[str]:
         binary = self.require_colab_bin()
         cmd = [binary, *args]
         safe_cmd_str = redact_secrets(" ".join(cmd), self._secrets())
-        try:
-            proc = subprocess.run(
+        if cancel_event is not None:
+            if cancel_event.is_set():
+                raise TaskCancelledError("任务已取消")
+            try:
+                child = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    start_new_session=True,
+                    env=ensure_loopback_no_proxy(),
+                )
+            except OSError as exc:
+                raise ColabCLIError(f"执行命令失败: {safe_cmd_str} -> {redact_secrets(str(exc), self._secrets())}") from exc
+
+            deadline = (time.monotonic() + timeout) if timeout is not None else None
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+            stdin_bytes = input_text.encode("utf-8") if input_text is not None else b""
+            stdin_pos = 0
+
+            sel = selectors.DefaultSelector()
+            if child.stdin is not None:
+                if stdin_bytes:
+                    os.set_blocking(child.stdin.fileno(), False)
+                    sel.register(child.stdin, selectors.EVENT_WRITE, "stdin")
+                else:
+                    child.stdin.close()
+            if child.stdout is not None:
+                os.set_blocking(child.stdout.fileno(), False)
+                sel.register(child.stdout, selectors.EVENT_READ, "stdout")
+            if child.stderr is not None:
+                os.set_blocking(child.stderr.fileno(), False)
+                sel.register(child.stderr, selectors.EVENT_READ, "stderr")
+
+            def _group_alive(pgid: int) -> bool:
+                try:
+                    os.killpg(pgid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+                except OSError:
+                    return False
+
+            def _kill_child_group() -> None:
+                pgid = child.pid
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    if child.poll() is None:
+                        child.terminate()
+                if child.poll() is None:
+                    try:
+                        child.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                grace_deadline = time.monotonic() + 0.3
+                while _group_alive(pgid) and time.monotonic() < grace_deadline:
+                    time.sleep(0.05)
+                if child.poll() is None or _group_alive(pgid):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        if child.poll() is None:
+                            child.kill()
+                    if child.poll() is None:
+                        try:
+                            child.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+
+            def _close_registered(fileobj: Any) -> None:
+                try:
+                    sel.unregister(fileobj)
+                except (KeyError, ValueError):
+                    pass
+                try:
+                    fileobj.close()
+                except OSError:
+                    pass
+
+            completed_normally = False
+            try:
+                while child.poll() is None or bool(sel.get_map()):
+                    if cancel_event.is_set():
+                        _kill_child_group()
+                        raise TaskCancelledError("已按请求取消当前操作")
+                    wait_sec = 0.05
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            _kill_child_group()
+                            raise ColabCLIError(f"命令执行超时（{timeout}s）: {safe_cmd_str}")
+                        wait_sec = min(wait_sec, remaining)
+
+                    if sel.get_map():
+                        events = sel.select(timeout=wait_sec)
+                        for key, _mask in events:
+                            tag = key.data
+                            fobj = key.fileobj
+                            fd = fobj.fileno()
+                            if tag == "stdin":
+                                try:
+                                    written = os.write(fd, stdin_bytes[stdin_pos : stdin_pos + 65536])
+                                    stdin_pos += written
+                                    if stdin_pos >= len(stdin_bytes):
+                                        _close_registered(fobj)
+                                except BlockingIOError:
+                                    pass
+                                except (BrokenPipeError, OSError):
+                                    _close_registered(fobj)
+                            else:
+                                try:
+                                    chunk = os.read(fd, 8192)
+                                except BlockingIOError:
+                                    continue
+                                except OSError:
+                                    _close_registered(fobj)
+                                    continue
+                                if not chunk:
+                                    _close_registered(fobj)
+                                elif tag == "stdout":
+                                    stdout_buf.extend(chunk)
+                                else:
+                                    stderr_buf.extend(chunk)
+                    else:
+                        time.sleep(wait_sec)
+                completed_normally = True
+            finally:
+                if not completed_normally:
+                    _kill_child_group()
+                for key in list(sel.get_map().values()):
+                    _close_registered(key.fileobj)
+                sel.close()
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            proc = subprocess.CompletedProcess(
                 cmd,
-                input=input_text,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-                env=ensure_loopback_no_proxy(),
+                child.returncode,
+                stdout_buf.decode("utf-8", errors="replace"),
+                stderr_buf.decode("utf-8", errors="replace"),
             )
-        except subprocess.TimeoutExpired as exc:
-            raise ColabCLIError(f"命令执行超时（{timeout}s）: {safe_cmd_str}") from exc
-        except OSError as exc:
-            raise ColabCLIError(f"执行命令失败: {safe_cmd_str} -> {redact_secrets(str(exc), self._secrets())}") from exc
+        else:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=input_text,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                    env=ensure_loopback_no_proxy(),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ColabCLIError(f"命令执行超时（{timeout}s）: {safe_cmd_str}") from exc
+            except OSError as exc:
+                raise ColabCLIError(f"执行命令失败: {safe_cmd_str} -> {redact_secrets(str(exc), self._secrets())}") from exc
 
         if check and proc.returncode != 0:
             detail = redact_secrets((proc.stderr or proc.stdout or "").strip(), self._secrets())
@@ -338,6 +526,10 @@ class ColabClient:
             drive_out = (drive_proc.stdout + "\n" + drive_proc.stderr).strip()
             drive_consent_ok = ext_ok and parse_drive_show_authorized(drive_proc.returncode, drive_out)
             drive_detail = "已授权 Google Drive" if drive_consent_ok else (drive_out or "尚未完成 colab drive consent")
+            drive_acct_fp = parse_drive_account_fingerprint(drive_out) if drive_consent_ok else ""
+        else:
+            drive_acct_fp = ""
+        self._drive_fp_cache = (time.monotonic(), drive_acct_fp)
 
         next_steps: list[str] = []
         if not colab_bin:
@@ -353,7 +545,11 @@ class ColabClient:
             "ready": bool(colab_bin and ssh_bin and ssh_key and ext_ok and drive_consent_ok),
             "colab_cli": {"installed": bool(colab_bin), "path": colab_bin},
             "colab_ext": {"installed": ext_ok, "detail": ext_detail},
-            "drive_consent": {"authorized": drive_consent_ok, "detail": drive_detail},
+            "drive_consent": {
+                "authorized": drive_consent_ok,
+                "detail": drive_detail,
+                "account_fingerprint": drive_acct_fp,
+            },
             "ssh": {"installed": bool(ssh_bin), "path": ssh_bin},
             "ssh_key": {"ready": bool(ssh_key), "path": ssh_key, "error": ssh_key_error},
             "uv": {"installed": bool(uv_bin), "path": uv_bin},
@@ -519,7 +715,57 @@ class ColabClient:
         if not parse_drive_show_authorized(drive_proc.returncode, drive_out):
             raise ColabCLIError(f"授权流程已结束，但未检测到有效的 Google Drive 凭据：\n{drive_out}")
         _emit("Google Drive 一次性授权成功！现在可以直接使用「0 CCU 下载到 Drive」和「扫描 Drive 缓存」。")
+        self._drive_fp_cache = None
         return {"authorized": True, "detail": drive_out}
+
+    def drive_account_fingerprint(self, *, force_refresh: bool = False) -> str:
+        """Return a privacy-safe hash identifying the currently authorized Google Drive account, or '' if unauthorized."""
+        now = time.monotonic()
+        if not force_refresh and self._drive_fp_cache is not None and (now - self._drive_fp_cache[0]) < 5.0:
+            return self._drive_fp_cache[1]
+        if not self.find_colab_bin():
+            self._drive_fp_cache = (now, "")
+            return ""
+        try:
+            proc = self._run(["drive", "show"], timeout=15, check=False)
+        except ColabCLIError:
+            self._drive_fp_cache = (now, "")
+            return ""
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if not parse_drive_show_authorized(proc.returncode, combined):
+            self._drive_fp_cache = (now, "")
+            return ""
+        fp = parse_drive_account_fingerprint(proc.stdout or combined)
+        self._drive_fp_cache = (now, fp)
+        return fp
+
+    def drive_token_and_account(self) -> tuple[str, str]:
+        """Atomically mint a Drive access token and derive its matching account fingerprint in one CLI call."""
+        proc = self._run(["drive", "token", "--whoami", "--json"], timeout=20, check=False)
+        if proc.returncode != 0:
+            # Backward fallback for older colab-ext builds without `--whoami`
+            proc = self._run(["drive", "token", "--json"], timeout=20, check=False)
+        if proc.returncode != 0:
+            raise ColabCLIError("无法获取 Google Drive 访问令牌，请确认已完成一次性授权。")
+        raw_out = (proc.stdout or "").strip()
+        try:
+            payload = json.loads(raw_out)
+        except ValueError as exc:
+            raise ColabCLIError("解析 Google Drive 令牌响应失败") from exc
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise ColabCLIError("Google Drive 令牌响应缺少 access_token")
+        fp = ""
+        if isinstance(payload, dict) and any(payload.get(k) for k in ("user_id", "email", "account", "drive_account")):
+            fp = parse_drive_account_fingerprint(raw_out)
+        if fp:
+            self._drive_fp_cache = (time.monotonic(), fp)
+        return token.strip(), fp
+
+    def drive_access_token(self) -> str:
+        """Mint a short-lived Google Drive OAuth access token via `colab drive token --json` (no VM needed)."""
+        token, _ = self.drive_token_and_account()
+        return token
 
     def usage(self) -> UsageInfo:
         proc = self._run(["usage"], timeout=30)
@@ -555,6 +801,11 @@ class ColabClient:
         gpu: str = "CPU",
         *,
         on_locked: Callable[[SessionInfo, bool], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        reuse_only: bool = False,
+        expected_endpoint: str = "",
+        cancel_verify_polls: int = 3,
+        cancel_verify_delay: float = 1.5,
     ) -> tuple[SessionInfo, bool]:
         """Ensure session exists with exact target hardware; acquires caller lease under the session lock
         and verifies compensating stop across BOTH session name and endpoint (including `[?]` anonymous rows)."""
@@ -563,8 +814,14 @@ class ColabClient:
         lock_path = self.settings.state_dir / "locks" / f"session_{clean_session}.lock"
 
         with file_lock(lock_path):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("已取消启动机器")
             info = self.inspect_session(clean_session)
             if not info.exists:
+                if reuse_only:
+                    raise ColabCLIError(
+                        f"要复用的机器 '{clean_session}' 已不存在，已中止操作，未开启新机器。"
+                    )
                 before_endpoints: set[str] | None = None
                 try:
                     before_endpoints = {s.endpoint for s in self.sessions() if s.endpoint}
@@ -577,7 +834,7 @@ class ColabClient:
 
                 created_endpoint = ""
                 try:
-                    self._run(args, timeout=180)
+                    self._run(args, timeout=180, cancel_event=cancel_event)
                     after = self.inspect_session(clean_session)
                     if after.endpoint:
                         created_endpoint = after.endpoint
@@ -589,48 +846,114 @@ class ColabClient:
                         on_locked(after, True)
                     return after, True
                 except BaseException as exc:
-                    # Compensating stop + release verification across BOTH session name and endpoint
-                    # (catches `[?]` anonymous endpoints & partial `colab new` failures!).
-                    stop_proc = self._run(["stop", "-s", clean_session], timeout=60, check=False)
-                    stop_detail = redact_secrets((stop_proc.stderr or stop_proc.stdout or "").strip(), self._secrets())
-                    stop_not_found = (
-                        f"session '{clean_session}' not found" in stop_detail.lower()
-                        or "not found" in stop_detail.lower()
-                    )
+                    # Compensating stop + delayed release verification across BOTH session name and endpoint
+                    # (catches `[?]` anonymous endpoints & delayed backend allocation visibility after interrupt!).
+                    stop_not_found = False
+                    explicit_release_confirmed = False
                     cleanup_issue = ""
-                    if stop_proc.returncode != 0 and not stop_not_found:
-                        cleanup_issue = f"补偿停机命令失败（退出码 {stop_proc.returncode}）：{stop_detail}"
-                    else:
+                    try:
+                        stop_proc = self._run(["stop", "-s", clean_session], timeout=60, check=False)
+                        stop_detail = redact_secrets(
+                            ((stop_proc.stdout or "") + "\n" + (stop_proc.stderr or "")).strip(),
+                            self._secrets(),
+                        )
+                        stop_not_found = (
+                            f"session '{clean_session}' not found" in stop_detail.lower()
+                            or "not found" in stop_detail.lower()
+                        )
+                        # google-colab-cli 0.8.0 exits 0 even when printing "Session '<name>' not found." on stdout!
+                        explicit_release_confirmed = stop_proc.returncode == 0 and not stop_not_found
+                        if stop_proc.returncode != 0 and not stop_not_found:
+                            cleanup_issue = f"补偿停机命令失败（退出码 {stop_proc.returncode}）：{stop_detail}"
+                    except ColabCLIError as stop_exc:
+                        cleanup_issue = f"补偿停机命令异常：{stop_exc}"
                         try:
-                            rem = self.sessions()
-                            rem_eps = {s.endpoint for s in rem if s.endpoint}
-                            if created_endpoint and created_endpoint in rem_eps:
-                                cleanup_issue = (
-                                    f"补偿停机后原实例 endpoint ({created_endpoint}) 仍出现在活跃列表中"
-                                    "（可能已失去本地会话名映射并显示为 [?]）"
-                                )
-                            elif any(s.name == clean_session for s in rem):
-                                cleanup_issue = f"补偿停机后会话 '{clean_session}' 仍出现在活跃列表中"
-                            elif not created_endpoint:
-                                if before_endpoints is not None:
-                                    unexpected_new = sorted(rem_eps - before_endpoints)
-                                    if unexpected_new:
-                                        cleanup_issue = (
-                                            f"补偿停机后检测到新增活跃实例 endpoint ({', '.join(unexpected_new)})，"
-                                            "可能是本次新建但未写入本地映射的计费实例"
-                                        )
-                                elif rem:
+                            rem_after_err = self.sessions()
+                            rem_err_eps = {s.endpoint for s in rem_after_err if s.endpoint}
+                            if created_endpoint and created_endpoint in rem_err_eps:
+                                cleanup_issue += f"；且原实例 endpoint ({created_endpoint}) 仍在活跃列表中"
+                            elif any(s.name == clean_session for s in rem_after_err):
+                                cleanup_issue += f"；且会话 '{clean_session}' 仍在活跃列表中"
+                            elif before_endpoints is not None:
+                                new_eps = sorted(rem_err_eps - before_endpoints)
+                                if new_eps:
+                                    cleanup_issue += f"；且检测到新增活跃实例 ({', '.join(new_eps)})"
+                        except ColabCLIError as verify_exc:
+                            cleanup_issue += f"；且无法核验 `colab sessions`（{verify_exc}）"
+                    if not cleanup_issue:
+                        polls = max(1, cancel_verify_polls) if (not created_endpoint and stop_not_found) else 1
+                        try:
+                            for attempt in range(polls):
+                                rem = self.sessions()
+                                rem_eps = {s.endpoint for s in rem if s.endpoint}
+                                if created_endpoint and created_endpoint in rem_eps:
                                     cleanup_issue = (
-                                        "新建过程未能获取实例 endpoint 且缺少创建前快照，当前后端仍有活跃实例，"
-                                        "无法确认本次分配是否已释放"
+                                        f"补偿停机后原实例 endpoint ({created_endpoint}) 仍出现在活跃列表中"
+                                        "（可能已失去本地会话名映射并显示为 [?]）"
                                     )
+                                    break
+                                if any(s.name == clean_session for s in rem):
+                                    # Delayed session registration appeared after initial `stop`: try one more stop!
+                                    try:
+                                        retry_stop = self._run(["stop", "-s", clean_session], timeout=60, check=False)
+                                    except ColabCLIError as retry_exc:
+                                        cleanup_issue = f"延迟复查再次停机异常：{retry_exc}"
+                                        break
+                                    retry_detail = redact_secrets(
+                                        ((retry_stop.stdout or "") + "\n" + (retry_stop.stderr or "")).strip(),
+                                        self._secrets(),
+                                    )
+                                    retry_not_found = (
+                                        f"session '{clean_session}' not found" in retry_detail.lower()
+                                        or "not found" in retry_detail.lower()
+                                    )
+                                    rem_after = self.sessions()
+                                    if (retry_stop.returncode != 0 and not retry_not_found) or any(
+                                        s.name == clean_session for s in rem_after
+                                    ):
+                                        cleanup_issue = f"补偿停机后会话 '{clean_session}' 仍出现在活跃列表中"
+                                        break
+                                    if retry_stop.returncode == 0 and not retry_not_found:
+                                        explicit_release_confirmed = True
+                                    rem = rem_after
+                                    rem_eps = {s.endpoint for s in rem if s.endpoint}
+                                if not created_endpoint:
+                                    if before_endpoints is not None:
+                                        unexpected_new = sorted(rem_eps - before_endpoints)
+                                        if unexpected_new:
+                                            cleanup_issue = (
+                                                f"补偿停机后检测到新增活跃实例 endpoint ({', '.join(unexpected_new)})，"
+                                                "可能是本次新建但未写入本地映射的计费实例"
+                                            )
+                                            break
+                                    elif rem:
+                                        cleanup_issue = (
+                                            "新建过程未能获取实例 endpoint 且缺少创建前快照，当前后端仍有活跃实例，"
+                                            "无法确认本次分配是否已释放"
+                                        )
+                                        break
+                                if attempt + 1 < polls and cancel_verify_delay > 0:
+                                    time.sleep(cancel_verify_delay)
                         except ColabCLIError as verify_exc:
                             cleanup_issue = f"补偿停机后无法通过 `colab sessions` 核验释放：{verify_exc}"
+                    interrupted_locally = isinstance(exc, TaskCancelledError) or "超时" in str(exc)
+                    if (
+                        not cleanup_issue
+                        and interrupted_locally
+                        and not created_endpoint
+                        and stop_not_found
+                        and not explicit_release_confirmed
+                    ):
+                        cleanup_issue = (
+                            f"开卡进程被中途打断或超时，未取得实例 endpoint 且停机返回会话不存在（已复查 {polls} 次均为空），"
+                            "无法排除 Colab 后端延迟分配的可能"
+                        )
                     if cleanup_issue:
                         ep_hint = f" (endpoint={created_endpoint})" if created_endpoint else ""
                         raise ColabCLIError(
-                            f"新建会话 '{clean_session}'{ep_hint} 过程失败（{exc}），且自动回收未确认成功（{cleanup_issue}），"
-                            f"该实例可能仍在计费，请立即手动检查 `colab sessions` 并释放！"
+                            f"停费未确认：新建会话 '{clean_session}'{ep_hint} 过程失败（{exc}），"
+                            f"且自动回收未确认成功（{cleanup_issue}），该实例可能仍在计费，"
+                            "请立即手动检查 `colab sessions` 并释放！"
                         ) from exc
                     if want_gpu != "CPU" and "超时" in str(exc):
                         raise ColabCLIError(
@@ -640,6 +963,11 @@ class ColabClient:
                         ) from exc
                     raise
 
+            if expected_endpoint and info.endpoint != expected_endpoint:
+                raise ColabCLIError(
+                    f"会话 '{clean_session}' 的实例已变更（预期 {expected_endpoint}，当前 {info.endpoint or '未知'}），"
+                    "已中止操作，请刷新页面后重新确认。"
+                )
             actual_gpu = (info.hardware or "UNKNOWN").upper()
             if actual_gpu != want_gpu:
                 raise ColabCLIError(
@@ -703,6 +1031,21 @@ class ColabClient:
                 )
 
             if only_if_endpoint and target_endpoint != only_if_endpoint:
+                # Preserve the new instance, AND verify the original endpoint isn't orphaned/still billing!
+                try:
+                    remaining = self.sessions()
+                except ColabCLIError as verify_exc:
+                    raise ColabCLIError(
+                        f"停费未确认：会话 '{clean_session}' 已换绑为新实例 {target_endpoint}（已保留未停），"
+                        f"且无法通过 `colab sessions` 核验原实例 endpoint ({only_if_endpoint}) 是否已释放：{verify_exc}"
+                    ) from verify_exc
+                active_eps = {s.endpoint for s in remaining if s.endpoint}
+                if only_if_endpoint in active_eps:
+                    raise ColabCLIError(
+                        f"停费未确认：会话 '{clean_session}' 已换绑为新实例 {target_endpoint}（已保留未停），"
+                        f"但原实例 endpoint ({only_if_endpoint}) 仍在后端活跃列表中（可能显示为 [?]），"
+                        "可能仍在计费，请立即手动检查 `colab sessions` 并释放！"
+                    )
                 return {
                     "session": clean_session,
                     "already_stopped": False,
@@ -710,9 +1053,9 @@ class ColabClient:
                     "skipped_active_leases": False,
                     "endpoint": only_if_endpoint,
                     "current_endpoint": target_endpoint,
-                    "endpoint_verified_gone": False,
+                    "endpoint_verified_gone": True,
                     "hardware": info.hardware,
-                    "remaining_sessions": [],
+                    "remaining_sessions": [s.to_dict() for s in remaining],
                     "usage": None,
                     "usage_query_status": "skipped",
                 }
@@ -770,7 +1113,14 @@ class ColabClient:
         except ColabCLIError:
             return None, "query_failed"
 
-    def mount_drive(self, session: str, *, readonly: bool = False, force: bool = False) -> dict[str, Any]:
+    def mount_drive(
+        self,
+        session: str,
+        *,
+        readonly: bool = False,
+        force: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         """Mount Google Drive headlessly via `colab-ext` and create a local writable alias (safe for readonly)."""
         clean_session = validate_safe_identifier(session, "会话名称")
         args = ["drive", "mount", "-s", clean_session]
@@ -779,7 +1129,9 @@ class ColabClient:
         if force:
             args.extend(["--force", "--purge-state"])
         try:
-            proc = self._run(args, timeout=120)
+            proc = self._run(args, timeout=120, cancel_event=cancel_event)
+        except TaskCancelledError:
+            raise
         except ColabCLIError as exc:
             msg = str(exc).lower()
             if "no such command 'drive'" in msg:
@@ -814,7 +1166,7 @@ class ColabClient:
             "print('DRIVE_READY=' + str(bool(real_dir and os.path.isdir(str(alias)))))\n"
             "print('DRIVE_REAL=' + str(real_dir or ''))\n"
         )
-        check_proc = self.exec_python(clean_session, check_code, timeout=30)
+        check_proc = self.exec_python(clean_session, check_code, timeout=30, cancel_event=cancel_event)
         combined = (check_proc.stdout or "") + "\n" + (check_proc.stderr or "")
         if "DRIVE_READY=True" not in combined:
             raise ColabCLIError(
@@ -829,7 +1181,14 @@ class ColabClient:
             "output": (proc.stdout or "").strip(),
         }
 
-    def install_packages(self, session: str, packages: Sequence[str], *, timeout: float = 600) -> str:
+    def install_packages(
+        self,
+        session: str,
+        packages: Sequence[str],
+        *,
+        timeout: float = 600,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
         """Install validated pip package specs safely over SSH (avoiding upstream `colab install` Python interpolation)."""
         clean_session = validate_safe_identifier(session, "会话名称")
         if not packages:
@@ -840,22 +1199,43 @@ class ColabClient:
             'python3 -m pip install -q --no-input -- "$@"',
             args=validated,
             timeout=timeout,
+            cancel_event=cancel_event,
         )
         return (proc.stdout or "").strip()
 
-    def upload(self, session: str, local_path: Path, remote_path: str, *, timeout: float = 300) -> str:
+    def upload(
+        self,
+        session: str,
+        local_path: Path,
+        remote_path: str,
+        *,
+        timeout: float = 300,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
         clean_session = validate_safe_identifier(session, "会话名称")
         if not local_path.exists():
             raise ColabCLIError(f"待上传本地文件不存在: {local_path}")
-        proc = self._run(["upload", "-s", clean_session, str(local_path), remote_path], timeout=timeout)
+        proc = self._run(
+            ["upload", "-s", clean_session, str(local_path), remote_path],
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
         return (proc.stdout or "").strip()
 
-    def exec_python(self, session: str, code: str, *, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+    def exec_python(
+        self,
+        session: str,
+        code: str,
+        *,
+        timeout: float = 60,
+        cancel_event: threading.Event | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         clean_session = validate_safe_identifier(session, "会话名称")
         return self._run(
             ["exec", "-s", clean_session, "--timeout", str(int(timeout))],
             input_text=code,
             timeout=timeout + 15,
+            cancel_event=cancel_event,
         )
 
     def ssh_run(
@@ -866,11 +1246,12 @@ class ColabClient:
         args: Sequence[str] = (),
         timeout: float = 300,
         check: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> subprocess.CompletedProcess[str]:
         clean_session = validate_safe_identifier(session, "会话名称")
         ssh_key = self.resolve_ssh_identity()
         cmd = ["ssh", "-i", str(ssh_key), "-s", clean_session, "--", "bash", "-s", "--", *args]
-        return self._run(cmd, input_text=bash_script, timeout=timeout, check=check)
+        return self._run(cmd, input_text=bash_script, timeout=timeout, check=check, cancel_event=cancel_event)
 
     def tail_remote_log(self, session: str, remote_log: str = "/content/server.log", lines: int = 80) -> str:
         clean_session = validate_safe_identifier(session, "会话名称")

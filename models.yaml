@@ -19,7 +19,7 @@ models:
       height: 1024
       steps: 30
       guidance_scale: 4.0
-    notes: 原有内置默认生图模型，L4 显卡全显存常驻，单张约 8-12 秒。
+    notes: 高质量插画与二次元生图主力，T4 自动启用省显存量化版，L4 单张约 8-12 秒。
 
   - key: flux-schnell
     name: FLUX.1-schnell
@@ -38,7 +38,7 @@ models:
       height: 1024
       steps: 4
       guidance_scale: 0.0
-    notes: 4 步极速出图；L4 部署时自动开启 cpu_offload，G4 可全显存常驻。
+    notes: 4 步极速出图；L4 自动开启省显存模式运行，G4 可全显存常驻。
 
   - key: sdxl-base
     name: Stable Diffusion XL Base 1.0
@@ -55,7 +55,7 @@ models:
       height: 1024
       steps: 28
       guidance_scale: 7.0
-    notes: 经典 SDXL 底座，支持通过 `cws train start --type image_lora` 训练并挂载自定义 LoRA。
+    notes: 经典 SDXL 生图底座，支持训练并挂载自定义画风 LoRA。
 
   - key: qwen2.5-7b
     name: Qwen2.5-7B-Instruct
@@ -71,7 +71,7 @@ models:
       max_tokens: 1024
       temperature: 0.7
       top_p: 0.9
-    notes: 轻量中文/英文对话与 QLoRA 微调主力，L4 性价比极高。
+    notes: 轻量中英文对话主力，T4 开启 4-bit 量化可流畅运行，也支持 LoRA 微调。
 
   - key: qwen2.5-vl-7b
     name: Qwen2.5-VL-7B-Instruct
@@ -87,7 +87,7 @@ models:
       max_tokens: 1024
       temperature: 0.6
       top_p: 0.9
-    notes: 多模态图文理解模型，支持在对话中附带图片提问（当前仅推理，暂未接入 VLM LoRA 训练）。
+    notes: 多模态图文理解模型，支持发图提问（仅推理）。
 
   - key: qwen2.5-32b
     name: Qwen2.5-32B-Instruct (vLLM)
@@ -103,7 +103,7 @@ models:
       max_tokens: 2048
       temperature: 0.7
       top_p: 0.9
-    notes: 32B 满血 BF16 推理，推荐 G4 (96GB) 搭配 vLLM 引擎；下载请务必先用免费 CPU 机落 Drive。
+    notes: 32B 满血中文/代码强推理，推荐 G4 (96GB)；建议先用免费下载存到网盘再部署。
 
   - key: wan2.1-t2v-1.3b
     name: Wan2.1 T2V 1.3B
@@ -124,7 +124,7 @@ models:
       fps: 16
       steps: 30
       guidance_scale: 5.0
-    notes: 轻量文生视频模型，L4 即可运行（默认开启 cpu_offload），适合快速验证提示词与分镜。
+    notes: 轻量文生视频模型，L4 自动开启省显存模式即可运行，适合快速验证提示词与分镜。
 
   - key: ltx-video
     name: LTX-Video 0.9.5

@@ -337,6 +337,7 @@ class TrainingManager:
         if not src.exists():
             raise ColabCLIError(f"本地数据路径不存在: {src}")
 
+        op_acct_fp = self.workstation.current_drive_account_fingerprint(force_refresh=True)
         target_session = validate_safe_identifier(session or self.settings.prep_session, "会话名称")
         existing = self.client.inspect_session(target_session)
         target_hw = existing.hardware if existing.exists else "CPU"
@@ -427,6 +428,22 @@ class TrainingManager:
                     stop_detail.get("skipped_active_leases") or stop_detail.get("skipped_endpoint_mismatch")
                 )
             self._emit(log, "[3/3] 数据集已写入 Google Drive。")
+
+        if callable(getattr(self.client, "drive_token_and_account", None)):
+            try:
+                self.workstation.refresh_drive_cache_direct(log=log)
+            except ColabCLIError:
+                pass
+        elif op_acct_fp is None:
+            try:
+                self.workstation.drive_cache.upsert_dataset(
+                    name=clean_name,
+                    drive_path=drive_dest,
+                    drive_root=self.workstation.drive_scope_root(),
+                    account_fingerprint=op_acct_fp,
+                )
+            except OSError:
+                pass
 
         return {
             "dataset": clean_name,
