@@ -197,7 +197,7 @@ def build_parser() -> StudioArgumentParser:
     p_mc.add_argument("-s", "--session", default=None)
     p_mc.add_argument("--auto-start-cpu", action="store_true")
 
-    p_md = mod_sub.add_parser("download", parents=[json_parent], help="用 0 CCU CPU 预下载模型到 Google Drive")
+    p_md = mod_sub.add_parser("download", parents=[json_parent], help="用低耗 CPU (~0.08 CCU/h) 预下载模型到 Google Drive")
     p_md.add_argument("key")
     p_md.add_argument("-s", "--session", default=None)
     p_md.add_argument("--allow-gpu-download", action="store_true")
@@ -260,7 +260,7 @@ def build_parser() -> StudioArgumentParser:
     p_tr = sub.add_parser("train", parents=[json_parent], help="LoRA 微调工作流（CLI 优先，适配 Codex/Agent）")
     tr_sub = p_tr.add_subparsers(dest="action", required=True)
 
-    p_td = tr_sub.add_parser("dataset-upload", parents=[json_parent], help="通过 0 CCU CPU 将本地数据上传到 Google Drive")
+    p_td = tr_sub.add_parser("dataset-upload", parents=[json_parent], help="通过低耗 CPU (~0.08 CCU/h) 将本地数据上传到 Google Drive")
     p_td.add_argument("local_path")
     p_td.add_argument("--name", required=True, help="Drive 中的数据集名称")
     p_td.add_argument("-s", "--session", default=None)

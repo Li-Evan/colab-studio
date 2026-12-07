@@ -819,8 +819,8 @@ def test_drive_show_parser_and_ensure_session_timeout_without_false_billing_alar
     assert parse_drive_show_authorized(0, '{"account": "default", "refresh_token": "<set>"}') is True
     assert parse_drive_show_authorized(0, "scopes: https://www.googleapis.com/auth/drive") is True
 
-    # Simulate `colab new --gpu L4` failing/timing out BEFORE creating any VM where `colab stop` exits 1 "not found":
-    # MUST verify `colab sessions` shows no new instance and NOT raise a false "可能仍在计费" alarm!
+    # Simulate `colab new --gpu L4` explicitly rejected by backend (HTTP 503) BEFORE creating any VM
+    # where `colab stop` exits 1 "not found": MUST verify no new instance and NOT raise a false "可能仍在计费" alarm!
     fake_bin = tmp_path / "colab_no_leak"
     _make_exec(
         fake_bin,
@@ -828,7 +828,7 @@ def test_drive_show_parser_and_ensure_session_timeout_without_false_billing_alar
 case "$1" in
   status) echo "[colab] Session '$3' not found." ;;
   sessions) echo "[pony-v7] m-s-existing | Hardware: T4 | Shape: Standard | Variant: GPU" ;;
-  new) echo "timed out waiting for L4" >&2; exit 1 ;;
+  new) echo "[colab] Backend returned HTTP 503 while allocating L4." >&2; exit 1 ;;
   stop) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
   ext) echo "colab-ext ok" ;;
   drive)
@@ -848,9 +848,31 @@ esac
         client.ensure_drive_ready()
 
     with pytest.raises(ColabCLIError) as exc_info:
-        client.ensure_session("cws-gpu", "L4")
+        client.ensure_session(
+            "cws-gpu", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01, assign_retry_delay=0.01
+        )
     assert "自动回收未确认成功" not in str(exc_info.value)
-    assert "timed out waiting for L4" in str(exc_info.value)
+    assert "HTTP 503" in str(exc_info.value)
+
+    # Upstream ReadTimeout ("Allocation request for L4 timed out") has an UNCERTAIN server-side outcome
+    # when `stop` returns not found -> MUST report `停费未确认` (NEVER claim "已核验后端未新增计费实例"!).
+    fake_bin_rt = tmp_path / "colab_readtimeout"
+    _make_exec(
+        fake_bin_rt,
+        r"""#!/usr/bin/env bash
+case "$1" in
+  status) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
+  sessions) echo "[colab] No active sessions found on server." ;;
+  new) echo "[colab] Allocation request for L4 timed out. Run 'colab sessions' to check." >&2; exit 1 ;;
+  stop) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
+esac
+""",
+    )
+    client_rt = ColabClient(cfg, colab_bin=str(fake_bin_rt))
+    with pytest.raises(ColabCLIError) as rt_exc:
+        client_rt.ensure_session("cws-gpu", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01)
+    assert "停费未确认" in str(rt_exc.value)
+    assert "已核验后端未新增计费实例" not in str(rt_exc.value)
 
     # Now simulate an actual leaked anonymous `[?]` instance even when `colab stop` says not found:
     # MUST STILL raise the loud billing alarm!
@@ -878,20 +900,39 @@ esac
         client_leak.ensure_session("cws-gpu", "L4")
 
 
+def _cancel_after_marker(marker: Path, ev: Any) -> Any:
+    """Wait until fake `colab new` touches `marker` before setting `ev`, avoiding timer races."""
+    import threading
+
+    stop_watch = threading.Event()
+
+    def _watch() -> None:
+        while not stop_watch.is_set():
+            if marker.exists():
+                ev.set()
+                return
+            stop_watch.wait(0.01)
+
+    t = threading.Thread(target=_watch, daemon=True)
+    t.start()
+    return stop_watch, t
+
+
 def test_ensure_session_cooperative_cancel_terminates_colab_new_cleanly(tmp_path: Path) -> None:
     import threading
 
     from colab_studio.colab_cli import TaskCancelledError
 
     # Case 1: `stop` explicitly finds and releases the interrupted session -> clean TaskCancelledError
+    started_ok = tmp_path / "started_ok"
     fake_bin_ok = tmp_path / "colab_slow_new_stopped"
     _make_exec(
         fake_bin_ok,
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
 case "$1" in
   status) echo "[colab] Session '$3' not found." ;;
   sessions) echo "[colab] No active sessions found on server." ;;
-  new) sleep 30 ;;
+  new) touch "{started_ok}"; sleep 30 ;;
   stop) echo "Stopped session $3."; exit 0 ;;
 esac
 """,
@@ -899,8 +940,7 @@ esac
     cfg = load_settings(state_dir=tmp_path / "state_cancel", output_dir=tmp_path / "out_cancel")
     client_ok = ColabClient(cfg, colab_bin=str(fake_bin_ok))
     ev = threading.Event()
-    timer = threading.Timer(0.25, ev.set)
-    timer.start()
+    stop_w, tw = _cancel_after_marker(started_ok, ev)
     t0 = time.monotonic()
     try:
         with pytest.raises(TaskCancelledError):
@@ -908,12 +948,14 @@ esac
                 "gpu-l4-cancel", "L4", cancel_event=ev, cancel_verify_polls=2, cancel_verify_delay=0.05
             )
     finally:
-        timer.cancel()
+        stop_w.set()
+        tw.join(timeout=2)
     assert time.monotonic() - t0 < 5.0
 
     # Case 2 (H1/B2): `stop` returns not found with EITHER exit 0 (google-colab-cli 0.8.0!) OR exit 1
     # -> MUST warn 停费未确认 (ColabCLIError), NEVER TaskCancelledError!
     for stop_rc in (0, 1):
+        started_unc = tmp_path / f"started_unc_{stop_rc}"
         fake_bin_unconfirmed = tmp_path / f"colab_slow_new_not_found_rc{stop_rc}"
         _make_exec(
             fake_bin_unconfirmed,
@@ -921,15 +963,14 @@ esac
 case "$1" in
   status) echo "[colab] Session '$3' not found." ;;
   sessions) echo "[colab] No active sessions found on server." ;;
-  new) sleep 30 ;;
+  new) touch "{started_unc}"; sleep 30 ;;
   stop) echo "[colab] Session '$3' not found."; echo "warning: transient notice" >&2; exit {stop_rc} ;;
 esac
 """,
         )
         client_unc = ColabClient(cfg, colab_bin=str(fake_bin_unconfirmed))
         ev2 = threading.Event()
-        timer2 = threading.Timer(0.2, ev2.set)
-        timer2.start()
+        stop_w2, tw2 = _cancel_after_marker(started_unc, ev2)
         try:
             with pytest.raises(ColabCLIError, match="停费未确认") as exc_info:
                 client_unc.ensure_session(
@@ -937,7 +978,8 @@ esac
                 )
             assert not isinstance(exc_info.value, TaskCancelledError)
         finally:
-            timer2.cancel()
+            stop_w2.set()
+            tw2.join(timeout=2)
 
     # Case 3 (M4): parent exits immediately while BOTH same-group AND detached (setsid) descendants hold stdout open
     # -> selector-based `_run` aborts promptly without blocking on `stream.close()`!
@@ -976,6 +1018,7 @@ esac
 
     # Case 5 (Round 5): compensating `stop` itself throws timeout -> MUST still verify sessions & raise 停费未确认!
     stop_timeout_calls: list[str] = []
+    started_ok.unlink(missing_ok=True)
     client_stop_to = ColabClient(cfg, colab_bin=str(fake_bin_ok))
     orig_run = client_stop_to._run
 
@@ -988,13 +1031,13 @@ esac
 
     client_stop_to._run = _run_stop_timeout  # type: ignore[method-assign]
     ev_st = threading.Event()
-    t_st = threading.Timer(0.2, ev_st.set)
-    t_st.start()
+    stop_wst, twst = _cancel_after_marker(started_ok, ev_st)
     try:
         with pytest.raises(ColabCLIError, match="停费未确认.*补偿停机命令异常"):
             client_stop_to.ensure_session("gpu-stop-to", "L4", cancel_event=ev_st)
     finally:
-        t_st.cancel()
+        stop_wst.set()
+        twst.join(timeout=2)
     assert len(stop_timeout_calls) >= 2
 
 
@@ -1003,6 +1046,7 @@ def test_ensure_session_cancel_catches_delayed_cloud_allocation(tmp_path: Path) 
     import threading
 
     counter_file = tmp_path / "sess_calls.txt"
+    started_delay = tmp_path / "started_delay"
     fake_bin = tmp_path / "colab_delayed_leak"
     _make_exec(
         fake_bin,
@@ -1020,7 +1064,7 @@ case "$1" in
       echo "[?] m-s-delayed99 | Hardware: L4 | Status: running"
     fi
     ;;
-  new) sleep 30 ;;
+  new) touch "{started_delay}"; sleep 30 ;;
   stop) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
 esac
 """,
@@ -1028,15 +1072,15 @@ esac
     cfg = load_settings(state_dir=tmp_path / "state_delay", output_dir=tmp_path / "out_delay")
     client = ColabClient(cfg, colab_bin=str(fake_bin))
     ev = threading.Event()
-    timer = threading.Timer(0.25, ev.set)
-    timer.start()
+    stop_wd, twd = _cancel_after_marker(started_delay, ev)
     try:
         with pytest.raises(ColabCLIError, match="停费未确认.*m-s-delayed99"):
             client.ensure_session(
                 "gpu-l4-delay", "L4", cancel_event=ev, cancel_verify_polls=3, cancel_verify_delay=0.05
             )
     finally:
-        timer.cancel()
+        stop_wd.set()
+        twd.join(timeout=2)
 
 
 def test_drive_consent_extracts_url_strips_browser_hook_and_supports_cancel(
@@ -1099,3 +1143,463 @@ exit 1
     assert "--no-browser" in args_log.read_text(encoding="utf-8")
     assert browser_log.read_text(encoding="utf-8").strip() == ""
     assert not any("AUTH_URL__" in line for line in seen_logs)
+
+
+def test_ensure_session_ignores_unrelated_concurrent_sessions_and_translates_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `colab new -s gpu-l4 --gpu L4` fails with HTTP 503/504 while `cws-prep` (CPU) & `gpu-t4` (T4)
+    start concurrently, NEVER raise a false '停费未确认' alarm blaming `cws-prep`; still catch `[?] L4` and
+    contradictory `[?] Hardware: CPU | Variant: GPU`; also avoid false stop when cancelled before spawn."""
+    import threading
+
+    from colab_studio.colab_cli import TaskCancelledError
+
+    for var in ("COLAB_CLI_ASSIGN_RETRIES", "COLAB_CLI_RETRY_BACKOFF", "COLAB_CLI_REQUEST_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+
+    env_dump = tmp_path / "env_dump.txt"
+    mode_file = tmp_path / "mode.txt"
+    status_code_file = tmp_path / "http_code.txt"
+    stop_calls = tmp_path / "stop_calls.txt"
+    new_calls = tmp_path / "new_calls.txt"
+    mode_file.write_text("unrelated", encoding="utf-8")
+    status_code_file.write_text("503", encoding="utf-8")
+    fake_bin = tmp_path / "colab_503"
+    _make_exec(
+        fake_bin,
+        f"""#!/usr/bin/env bash
+case "$1" in
+  status)
+    echo "[colab] Session '$3' not found." >&2
+    exit 1
+    ;;
+  sessions)
+    if [[ ! -f "{tmp_path / 'after_new'}" ]]; then
+      echo "[colab] No active sessions found on server."
+      exit 0
+    fi
+    MODE="$(cat "{mode_file}")"
+    if [[ "$MODE" == "unrelated" ]]; then
+      echo "[cws-prep] m-s-cpu-concurrent | Hardware: CPU | Shape: Standard | Variant: DEFAULT"
+      echo "[gpu-t4] m-s-t4-concurrent | Hardware: T4 | Shape: Standard | Variant: GPU"
+      exit 0
+    fi
+    if [[ "$MODE" == "anon_cpu_gpu_variant" ]]; then
+      echo "[?] gpu-orphan-unknown | Hardware: CPU | Shape: Standard | Variant: GPU"
+      exit 0
+    fi
+    echo "[?] m-s-anon-l4 | Hardware: L4 | Shape: Standard | Variant: GPU"
+    exit 0
+    ;;
+  new)
+    echo "new" >> "{new_calls}"
+    echo "RETRIES=${{COLAB_CLI_ASSIGN_RETRIES:-}} BACKOFF=${{COLAB_CLI_RETRY_BACKOFF:-}} TIMEOUT=${{COLAB_CLI_REQUEST_TIMEOUT:-}}" > "{env_dump}"
+    touch "{tmp_path / 'after_new'}"
+    CODE="$(cat "{status_code_file}")"
+    echo "[colab] Creating session 'gpu-l4'..."
+    if [[ "$CODE" == "retry_then_504" ]]; then
+      echo "Assignment request failed; retrying in 5s" >&2
+      echo "[colab] Backend returned HTTP 504 while allocating L4." >&2
+      exit 1
+    fi
+    echo "[colab] Backend returned HTTP $CODE while allocating L4. capacity for this runtime may be temporarily unavailable." >&2
+    exit 1
+    ;;
+  stop)
+    echo "stop $*" >> "{stop_calls}"
+    echo "[colab] Session '$3' not found." >&2
+    exit 1
+    ;;
+esac
+""",
+    )
+    cfg = load_settings(state_dir=tmp_path / "state", output_dir=tmp_path / "out")
+    client = ColabClient(cfg, colab_bin=str(fake_bin))
+
+    # 1) Default env sends COLAB_CLI_ASSIGN_RETRIES=0 to upstream and performs 1 clean Studio retry on explicit HTTP 503
+    logs: list[str] = []
+    with pytest.raises(ColabCLIError) as exc_info:
+        client.ensure_session(
+            "gpu-l4",
+            "L4",
+            cancel_verify_polls=2,
+            cancel_verify_delay=0.01,
+            assign_retry_delay=0.01,
+            log=logs.append,
+        )
+    msg = str(exc_info.value)
+    assert "停费未确认" not in msg
+    assert "m-s-cpu-concurrent" not in msg
+    assert "L4" in msg and "HTTP 503" in msg and "T4" in msg
+    assert any("Creating session 'gpu-l4'" in line for line in logs)
+    assert len(new_calls.read_text(encoding="utf-8").splitlines()) == 2
+    assert env_dump.read_text(encoding="utf-8").strip() == "RETRIES=0 BACKOFF=5 TIMEOUT=35"
+
+    # 2) HTTP 504 (Gateway Timeout, even after retry) MUST preserve 504 AND raise `停费未确认` (never claim verified-none!)
+    (tmp_path / "after_new").unlink()
+    new_calls.unlink()
+    status_code_file.write_text("retry_then_504", encoding="utf-8")
+    monkeypatch.setenv("COLAB_CLI_REQUEST_TIMEOUT", "46")
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "1")
+    seen_timeouts: list[float | None] = []
+    orig_run_method = client._run
+
+    def _spy_run(args: Any, **kw: Any) -> Any:
+        if list(args)[:1] == ["new"]:
+            seen_timeouts.append(kw.get("timeout"))
+        return orig_run_method(args, **kw)
+
+    monkeypatch.setattr(client, "_run", _spy_run)
+    with pytest.raises(ColabCLIError) as exc_504:
+        client.ensure_session(
+            "gpu-l4", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01, assign_retry_delay=0.01
+        )
+    msg_504 = str(exc_504.value)
+    assert "停费未确认" in msg_504
+    assert "HTTP 504" in msg_504
+    assert "已核验未开出计费实例" not in msg_504
+    assert env_dump.read_text(encoding="utf-8").strip() == "RETRIES=1 BACKOFF=5 TIMEOUT=46"
+    # Outer timeout must cover separate connect+read (2 * 46s) across GET+POST for all retries: 4*(1+1)*46 + 5 + 30 = 403s
+    assert seen_timeouts and seen_timeouts[-1] is not None and seen_timeouts[-1] >= 400.0
+    monkeypatch.delenv("COLAB_CLI_ASSIGN_RETRIES", raising=False)
+    monkeypatch.delenv("COLAB_CLI_REQUEST_TIMEOUT", raising=False)
+    monkeypatch.setattr(client, "_run", orig_run_method)
+
+    # 3) Anonymous `[?] Hardware: L4` appearing concurrently -> MUST trigger `停费未确认`!
+    (tmp_path / "after_new").unlink()
+    status_code_file.write_text("503", encoding="utf-8")
+    mode_file.write_text("anon_l4", encoding="utf-8")
+    with pytest.raises(ColabCLIError) as anon_exc:
+        client.ensure_session(
+            "gpu-l4", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01, assign_retry_delay=0.01
+        )
+    assert "停费未确认" in str(anon_exc.value)
+    assert "m-s-anon-l4" in str(anon_exc.value)
+
+    # 4) Anonymous `[?] Hardware: CPU | Variant: GPU` (Public API unknown accelerator fallback) -> MUST trigger `停费未确认`!
+    (tmp_path / "after_new").unlink()
+    mode_file.write_text("anon_cpu_gpu_variant", encoding="utf-8")
+    with pytest.raises(ColabCLIError) as var_exc:
+        client.ensure_session(
+            "gpu-l4", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01, assign_retry_delay=0.01
+        )
+    assert "停费未确认" in str(var_exc.value)
+    assert "gpu-orphan-unknown" in str(var_exc.value)
+
+    # 5) Cancellation triggered during pre-create snapshot (before `colab new` spawns) -> clean TaskCancelledError, NO stop!
+    (tmp_path / "after_new").unlink()
+    stop_calls.unlink(missing_ok=True)
+    cancel_ev = threading.Event()
+    orig_sessions = client.sessions
+
+    def _cancel_on_before_snapshot() -> list[Any]:
+        cancel_ev.set()
+        return orig_sessions()
+
+    monkeypatch.setattr(client, "sessions", _cancel_on_before_snapshot)
+    with pytest.raises(TaskCancelledError):
+        client.ensure_session(
+            "gpu-l4",
+            "L4",
+            cancel_event=cancel_ev,
+            cancel_verify_polls=2,
+            cancel_verify_delay=0.01,
+            assign_retry_delay=0.01,
+        )
+    assert not stop_calls.exists(), "Cancelling before `colab new` spawns must not trigger compensating stop!"
+
+    # 6) Round 3 Blocker 1: `new` succeeds (exit 0), then post-create `status` fails with HTTP 503 while `stop` says not found
+    # -> MUST report `停费未确认` preserving status error (NEVER claim "申请 L4 失败 / 已核验未开出计费实例"!).
+    fake_bin_post503 = tmp_path / "colab_post_new_status_503"
+    created_flag = tmp_path / "post_new_created"
+    _make_exec(
+        fake_bin_post503,
+        f"""#!/usr/bin/env bash
+case "$1" in
+  status)
+    if [[ -f "{created_flag}" ]]; then
+      echo "HTTP 503 Service Unavailable while querying status" >&2
+      exit 1
+    fi
+    echo "[colab] Session '$3' not found." >&2
+    exit 1
+    ;;
+  sessions)
+    echo "[colab] No active sessions found on server."
+    exit 0
+    ;;
+  new)
+    touch "{created_flag}"
+    echo "[colab] Session READY."
+    exit 0
+    ;;
+  stop)
+    echo "[colab] Session '$3' not found." >&2
+    exit 1
+    ;;
+esac
+""",
+    )
+    client_post503 = ColabClient(cfg, colab_bin=str(fake_bin_post503))
+    with pytest.raises(ColabCLIError) as post_exc:
+        client_post503.ensure_session(
+            "gpu-l4-post503", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01, assign_retry_delay=0.01
+        )
+    post_msg = str(post_exc.value)
+    assert "停费未确认" in post_msg
+    assert "查询会话 'gpu-l4-post503' 状态失败" in post_msg
+    assert "已核验未开出计费实例" not in post_msg
+
+    # 7) Round 3 Blocker 2: Explicit COLAB_CLI_ASSIGN_RETRIES=1 failing with 412 OR 500 (WITHOUT `retrying` text on stderr!)
+    # -> MUST report `停费未确认` because attempt 0 could have timed out silently!
+    for code_mode, err_line in (
+        ("412", "[colab] Allocation refused (precondition failed)."),
+        ("500", "[colab] Backend returned HTTP 500 Internal Server Error."),
+    ):
+        fake_bin_r1 = tmp_path / f"colab_r1_{code_mode}"
+        _make_exec(
+            fake_bin_r1,
+            f"""#!/usr/bin/env bash
+case "$1" in
+  status) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
+  sessions) echo "[colab] No active sessions found on server."; exit 0 ;;
+  new) echo "{err_line}" >&2; exit 1 ;;
+  stop) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
+esac
+""",
+        )
+        monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "1")
+        client_r1 = ColabClient(cfg, colab_bin=str(fake_bin_r1))
+        with pytest.raises(ColabCLIError) as r1_exc:
+            client_r1.ensure_session(
+                f"gpu-r1-{code_mode}", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01, assign_retry_delay=0.01
+            )
+        r1_msg = str(r1_exc.value)
+        assert "停费未确认" in r1_msg
+        assert "已核验未新增计费实例" not in r1_msg
+        monkeypatch.delenv("COLAB_CLI_ASSIGN_RETRIES", raising=False)
+
+    # 8) Round 3 High: Reusing a session with contradictory `Hardware: CPU | Variant: GPU` as CPU MUST be rejected!
+    fake_bin_var_gpu = tmp_path / "colab_var_gpu"
+    _make_exec(
+        fake_bin_var_gpu,
+        """#!/usr/bin/env bash
+case "$1" in
+  status) echo "[cws-prep] gpu-mystery-1 | Hardware: CPU | Shape: Standard | Variant: GPU" ;;
+esac
+""",
+    )
+    client_var_gpu = ColabClient(cfg, colab_bin=str(fake_bin_var_gpu))
+    with pytest.raises(ColabCLIError, match="疑似计费加速卡"):
+        client_var_gpu.ensure_session("cws-prep", "CPU")
+
+    # 9) Round 4 High: Newly created session returning `Hardware: CPU | Variant: GPU` MUST be rejected,
+    # stopped & verified gone BEFORE `on_locked` is ever called!
+    new_var_flag = tmp_path / "new_var_created"
+    new_var_stopped = tmp_path / "new_var_stopped"
+    fake_bin_new_var = tmp_path / "colab_new_var_gpu"
+    _make_exec(
+        fake_bin_new_var,
+        f"""#!/usr/bin/env bash
+case "$1" in
+  status)
+    if [[ -f "{new_var_flag}" && ! -f "{new_var_stopped}" ]]; then
+      echo "[cws-prep-new] gpu-mystery-new | Hardware: CPU | Shape: Standard | Variant: GPU"
+      exit 0
+    fi
+    echo "[colab] Session '$3' not found." >&2
+    exit 1
+    ;;
+  sessions)
+    if [[ -f "{new_var_flag}" && ! -f "{new_var_stopped}" ]]; then
+      echo "[cws-prep-new] gpu-mystery-new | Hardware: CPU | Shape: Standard | Variant: GPU"
+    else
+      echo "[colab] No active sessions found on server."
+    fi
+    exit 0
+    ;;
+  new)
+    touch "{new_var_flag}"
+    echo "[colab] Session READY."
+    exit 0
+    ;;
+  stop)
+    touch "{new_var_stopped}"
+    echo "Stopped session $3."
+    exit 0
+    ;;
+esac
+""",
+    )
+    locked_calls: list[Any] = []
+    client_new_var = ColabClient(cfg, colab_bin=str(fake_bin_new_var))
+    with pytest.raises(ColabCLIError, match="疑似计费加速卡.*自动停机回收"):
+        client_new_var.ensure_session("cws-prep-new", "CPU", on_locked=lambda info, c: locked_calls.append((info, c)))
+    assert locked_calls == [], "Must NEVER acquire lease when newly allocated session has mismatched Variant=GPU!"
+    assert new_var_stopped.exists(), "Must trigger compensating stop on newly created mismatched session!"
+
+    # 10) Round 5 High: Local `status` reports `CPU/DEFAULT` while server `sessions()` reports `CPU/GPU` for same endpoint
+    # -> MUST still reject via server-authoritative `sessions()` BEFORE `on_locked` and stop/verify gone!
+    srv_flag = tmp_path / "srv_mismatch_created"
+    srv_stopped = tmp_path / "srv_mismatch_stopped"
+    fake_bin_srv_mismatch = tmp_path / "colab_srv_mismatch"
+    _make_exec(
+        fake_bin_srv_mismatch,
+        f"""#!/usr/bin/env bash
+case "$1" in
+  status)
+    if [[ -f "{srv_flag}" && ! -f "{srv_stopped}" ]]; then
+      echo "[cws-srv] gpu-srv-mismatch | Hardware: CPU | Shape: Standard | Variant: DEFAULT"
+      exit 0
+    fi
+    echo "[colab] Session '$3' not found." >&2
+    exit 1
+    ;;
+  sessions)
+    if [[ -f "{srv_flag}" && ! -f "{srv_stopped}" ]]; then
+      echo "[cws-srv] gpu-srv-mismatch | Hardware: CPU | Shape: Standard | Variant: GPU"
+    else
+      echo "[colab] No active sessions found on server."
+    fi
+    exit 0
+    ;;
+  new)
+    touch "{srv_flag}"
+    echo "[colab] Session READY."
+    exit 0
+    ;;
+  stop)
+    touch "{srv_stopped}"
+    echo "Stopped session $3."
+    exit 0
+    ;;
+esac
+""",
+    )
+    srv_locked_calls: list[Any] = []
+    client_srv_mismatch = ColabClient(cfg, colab_bin=str(fake_bin_srv_mismatch))
+    with pytest.raises(ColabCLIError, match="服务端分配.*疑似计费加速卡.*自动停机回收"):
+        client_srv_mismatch.ensure_session(
+            "cws-srv", "CPU", on_locked=lambda info, c: srv_locked_calls.append((info, c))
+        )
+    assert srv_locked_calls == [], "Must NEVER acquire lease when server `sessions()` contradicts local `status`!"
+    assert srv_stopped.exists(), "Must trigger compensating stop when server `sessions()` shows mismatched GPU!"
+
+
+def test_mount_drive_lock_serializes_concurrent_mounts_retries_rc7_and_formats_error(tmp_path: Path) -> None:
+    import threading
+
+    from colab_studio.colab_cli import TaskCancelledError
+
+    active_file = tmp_path / "active_mount"
+    overlap_file = tmp_path / "overlap"
+    calls_file = tmp_path / "mount_calls.log"
+    fail_mode = tmp_path / "fail_mode.txt"
+    fail_mode.write_text("retry_once", encoding="utf-8")
+
+    fake_bin = tmp_path / "colab_drive_lock"
+    _make_exec(
+        fake_bin,
+        f"""#!/usr/bin/env bash
+if [[ "$1" == "drive" && "$2" == "mount" ]]; then
+  echo "$*" >> "{calls_file}"
+  if [[ -f "{active_file}" ]]; then
+    echo "OVERLAP" >> "{overlap_file}"
+  fi
+  touch "{active_file}"
+  sleep 0.25
+  rm -f "{active_file}"
+  MODE="$(cat "{fail_mode}")"
+  if [[ "$MODE" == "retry_once" && "$*" != *"--force"* ]]; then
+    echo '[drive] cws-prep (default) -> /content/drive (shim mode), browser-free ...'
+    echo '[drive] FAILED: {{"ok": false, "stage": "drive", "rc": 7, "mode": "shim", "drive_log": "phenotype_impl.cc noisy stack"}}' >&2
+    exit 1
+  fi
+  if [[ "$MODE" == "always_fail" ]]; then
+    echo '[drive] FAILED: {{"ok": false, "stage": "drive", "rc": 7, "error": "drivefs crashed", "hint": "retry later", "dfs_log_errors": "phenotype_impl.cc huge dump"}}' >&2
+    exit 1
+  fi
+  if [[ "$MODE" == "token_scope" ]]; then
+    echo '[drive] FAILED: {{"ok": false, "stage": "token", "error": "served token lacks the drive scope"}}' >&2
+    exit 1
+  fi
+  echo "[drive] mounted ok"
+  exit 0
+fi
+if [[ "$1" == "exec" ]]; then
+  echo "DRIVE_READY=True"
+  echo "DRIVE_REAL=/content/drive/MyDrive"
+  exit 0
+fi
+exit 0
+""",
+    )
+    cfg = load_settings(state_dir=tmp_path / "state", output_dir=tmp_path / "out")
+    client = ColabClient(cfg, colab_bin=str(fake_bin))
+
+    # 1) Two concurrent mount_drive calls on same session: strictly serialized (no overlap!) + transient rc=7 auto-retries!
+    results: list[dict[str, Any]] = []
+    errors: list[BaseException] = []
+    logs_a: list[str] = []
+    logs_b: list[str] = []
+
+    def _run_mount(log_list: list[str]) -> None:
+        try:
+            results.append(client.mount_drive("cws-prep", log=log_list.append))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_mount, args=(logs_a,))
+    t2 = threading.Thread(target=_run_mount, args=(logs_b,))
+    t1.start()
+    time.sleep(0.05)
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors
+    assert len(results) == 2
+    assert not overlap_file.exists(), "Concurrent mount_drive invocations must never overlap!"
+    mount_lines = calls_file.read_text(encoding="utf-8").splitlines()
+    assert any("--force --purge-state" in line for line in mount_lines)
+    assert any("正在清理 DriveFS 缓存并自动重试一次" in line for line in logs_a + logs_b)
+
+    # 2) Persistent DriveFS failure yields concise Chinese summary without raw C++ phenotype dump
+    fail_mode.write_text("always_fail", encoding="utf-8")
+    with pytest.raises(ColabCLIError) as err_info:
+        client.mount_drive("cws-prep")
+    summary = str(err_info.value)
+    assert "Google Drive 挂载失败" in summary
+    assert "drivefs crashed" in summary
+    assert "phenotype_impl.cc" not in summary
+
+    # 2b) Permanent token/scope error (`stage=token`) MUST NOT trigger `--force --purge-state` retry!
+    calls_file.write_text("", encoding="utf-8")
+    fail_mode.write_text("token_scope", encoding="utf-8")
+    with pytest.raises(ColabCLIError, match="served token lacks the drive scope"):
+        client.mount_drive("cws-prep")
+    token_calls = calls_file.read_text(encoding="utf-8").splitlines()
+    assert len(token_calls) == 1 and "--purge-state" not in token_calls[0]
+
+    # 3) Waiting caller cancelled via cancel_event aborts promptly without waiting for holder
+    fail_mode.write_text("ok", encoding="utf-8")
+    lock_path = cfg.state_dir / "locks" / "drive_mount_cws-prep.lock"
+    from colab_studio.locking import file_lock
+
+    cancel_ev = threading.Event()
+    wait_err: list[BaseException] = []
+
+    def _blocked_mount() -> None:
+        try:
+            client.mount_drive("cws-prep", cancel_event=cancel_ev)
+        except BaseException as exc:  # noqa: BLE001
+            wait_err.append(exc)
+
+    with file_lock(lock_path):
+        tw = threading.Thread(target=_blocked_mount)
+        tw.start()
+        time.sleep(0.08)
+        cancel_ev.set()
+        tw.join(timeout=3)
+    assert len(wait_err) == 1 and isinstance(wait_err[0], TaskCancelledError)

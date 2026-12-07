@@ -292,17 +292,18 @@ def evaluate_deploy_gpu(model: ModelSpec, target_gpu: str) -> GpuGuardrailResult
 
 
 def evaluate_download_gpu(hardware: str, disk_gb: float, allow_gpu_download: bool = False) -> GpuGuardrailResult:
-    """Enforce zero-burn rule: never download/upload heavy payloads using expensive GPUs."""
+    """Enforce low-cost download rule: never download/upload heavy payloads using expensive GPUs."""
     gpu = normalize_gpu(hardware)
     spec = GPU_CATALOG[gpu]
+    cpu_rate = GPU_CATALOG["CPU"].ccu_per_hour
     if gpu == "CPU":
         return GpuGuardrailResult(
             level="ok",
             gpu=gpu,
             recommended_gpu="CPU",
-            gpu_ccu_per_hour=0.0,
-            recommended_ccu_per_hour=0.0,
-            message="使用 0 CCU 免费 CPU 实例处理下载/上传任务，符合零浪费规范。",
+            gpu_ccu_per_hour=spec.ccu_per_hour,
+            recommended_ccu_per_hour=cpu_rate,
+            message=f"使用低耗 CPU 实例（约 {cpu_rate:.2f} CCU/h）处理下载/上传任务，相比 GPU 节省 90% 以上算力。",
         )
 
     if spec.ccu_per_hour >= 5.0 and not allow_gpu_download:
@@ -311,10 +312,10 @@ def evaluate_download_gpu(hardware: str, disk_gb: float, allow_gpu_download: boo
             gpu=gpu,
             recommended_gpu="CPU",
             gpu_ccu_per_hour=spec.ccu_per_hour,
-            recommended_ccu_per_hour=0.0,
+            recommended_ccu_per_hour=cpu_rate,
             message=(
                 f"已拦截防烧钱：禁止用高价 {gpu}（{spec.ccu_per_hour} CCU/h）直接下载/上传约 {disk_gb:.1f}GB 资源。"
-                "请先走 0 CCU CPU 会话落 Google Drive（如确需强制执行请传 --allow-gpu-download / --force-gpu）。"
+                f"请先走低耗 CPU（约 {cpu_rate:.2f} CCU/h）会话落 Google Drive（如确需强制执行请传 --allow-gpu-download / --force-gpu）。"
             ),
         )
 
@@ -323,8 +324,8 @@ def evaluate_download_gpu(hardware: str, disk_gb: float, allow_gpu_download: boo
         gpu=gpu,
         recommended_gpu="CPU",
         gpu_ccu_per_hour=spec.ccu_per_hour,
-        recommended_ccu_per_hour=0.0,
-        message=f"提醒：正在使用 {gpu}（{spec.ccu_per_hour} CCU/h）执行下载/上传，常规建议改用 0 CCU CPU 会话。",
+        recommended_ccu_per_hour=cpu_rate,
+        message=f"提醒：正在使用 {gpu}（{spec.ccu_per_hour} CCU/h）执行下载/上传，常规建议改用低耗 CPU 会话（约 {cpu_rate:.2f} CCU/h）。",
     )
 
 

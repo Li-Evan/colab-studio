@@ -351,12 +351,13 @@ def create_app(
 
     @application.post("/api/v1/machines/up")
     async def machine_up(req: MachineUpRequest) -> dict[str, Any]:
+        target_gpu = req.gpu.upper()
         return tasks.submit_managed(
             "machine_up",
-            f"开启 GPU 机器 {req.session} ({req.gpu.upper()})" if req.gpu.upper() != "CPU" else f"开启免费 CPU {req.session}",
+            f"开启 GPU 机器 {req.session} ({target_gpu})" if target_gpu != "CPU" else f"开启低耗 CPU {req.session}",
             lambda handle: workstation.start_machine(
                 session=req.session,
-                gpu=req.gpu,
+                gpu=target_gpu,
                 mount_drive=req.mount_drive,
                 readonly_drive=req.readonly_drive,
                 cancel_event=handle.cancel_event,
@@ -364,6 +365,7 @@ def create_app(
             ),
             dedupe_key=f"machine_up:{req.session}",
             cancellable=True,
+            initial_meta={"session": req.session, "gpu": target_gpu},
         )
 
     @application.post("/api/v1/machines/stop")
@@ -509,7 +511,7 @@ def create_app(
         cache_key = spec.base_model_key or spec.key
         return tasks.submit_managed(
             "model_download",
-            f"免费预下载 {spec.name}",
+            f"预下载 {spec.name}",
             lambda handle: workstation.download_model(
                 cache_key,
                 session=req.session,

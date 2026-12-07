@@ -52,9 +52,9 @@ GPU_CATALOG: dict[str, GpuSpec] = {
     "CPU": GpuSpec(
         name="CPU",
         vram_gb=0.0,
-        ccu_per_hour=0.0,
+        ccu_per_hour=0.08,
         arch="Host CPU",
-        summary="0 CCU 免费实例：模型下载到 Google Drive、数据集预处理专用",
+        summary="低耗 CPU 实例（约 0.08 CCU/h）：模型预下载到 Google Drive、数据集上传专用，比 GPU 省 90%+ 算力",
     ),
     "T4": GpuSpec(
         name="T4",

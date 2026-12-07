@@ -14,7 +14,7 @@ Colab Studio 把 Google Colab 的机器开停、Google Drive 免浏览器静默�
 
 ## 解决什么问题
 
-- **防止高价 GPU 空转烧额度**：内置 0 CCU 免费 CPU 预下载管线，先把 15GB～65GB 模型从 HuggingFace 拉进 Google Drive，开 GPU 时再从内网并发拷贝到机器本地 NVMe SSD（避开 FUSE 限速），同时在网页和 CLI 层自带显存与费率拦截提醒。
+- **防止高价 GPU 空转烧额度**：内置低耗 CPU（约 `0.08 CCU/h`，比 GPU 省 90%+ 算力）预下载管线，先把 15GB～65GB 模型从 HuggingFace 拉进 Google Drive，开 GPU 时再从内网并发拷贝到机器本地 NVMe SSD（避开 FUSE 限速），同时在网页和 CLI 层自带显存与费率拦截提醒。
 - **关机必核验，拒绝幽灵扣费**：停机自动断开本地隧道、释放远端会话、反复核查实例已消失，并输出运行时长、估算消耗 CCU 与剩余余额；建机异常失败时也会校验 endpoint 再回收。
 - **开箱即用的多模态推理与训练**：一套远端服务支持文本/视觉对话（Transformers / vLLM / llama.cpp）、生图（AuraFlow / FLUX / SDXL，含 T4 硬件 FP16 与 GGUF 量化适配）、文生视频（Wan2.1 / LTX-Video），以及后台 `llm_lora` / `image_lora` 训练并一键回流模型库。
 - **弹窗式一次性 Google Drive 授权**：内置弹窗引导，点击「一键授权 Google Drive」直接弹出 Google 登录小窗，授权完成后自动检测并关闭，后续全部静默挂载。
@@ -29,7 +29,7 @@ Colab Studio 把 Google Colab 的机器开停、Google Drive 免浏览器静默�
    │
    ▼
 Google Colab 云端实例
-   ├── 0 CCU 免费 CPU 机 ──> HuggingFace 下载模型 / 上传数据集 -> Google Drive 持久化仓库
+   ├── 低耗 CPU 机 (~0.08 CCU/h) ──> HuggingFace 下载模型 / 上传数据集 -> Google Drive 持久化仓库
    └── GPU 机（T4/L4/A100/G4/H100）──> SHA-256 校验并发拷至本地 NVMe SSD
                                          ├── remote/runner.py  （统一对话 / 视觉 / 生图 / 生视频服务）
                                          └── remote/trainer.py （后台 nohup LoRA 训练 + 自动回存 Drive）
@@ -39,7 +39,7 @@ Google Colab 云端实例
 
 | 硬件 | 显存 | 参考费率 (CCU/h) | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| **CPU** | 0 GB | **0.00** | 模型预下载到 Google Drive、数据集上传与缓存扫描 |
+| **CPU** | 0 GB | **~0.08** | 模型预下载到 Google Drive、数据集上传与缓存扫描 |
 | **T4** | 15 GB | 1.19 | 4-bit 轻量对话（7B）、GGUF 量化生图与低成本验证 |
 | **L4** | 22.5 GB | 1.71 | 日常主力：常规生图、7B–14B 对话、轻量视频与 QLoRA 微调 |
 | **A100** | 40 GB | 8.71 | 中大型模型推理与 LoRA 训练 |
@@ -92,7 +92,7 @@ make web
 
 浏览器打开 `http://127.0.0.1:3000`，包含三个工作区：
 
-1. **模型准备**：开关 CPU/GPU 会话、管理本地 SSH 隧道、弹窗授权 Drive、扫描缓存、添加自定义模型、一键 `0 CCU 下载到 Drive`、一键 `部署到 GPU` 并查看实时日志。
+1. **机器与模型**：开关 CPU/GPU 会话、管理本地 SSH 隧道、弹窗授权 Drive、直连网盘 API 扫描缓存、添加自定义模型、一键低耗 CPU 预下载到 Drive、一键部署到 GPU 并查看实时日志。
 2. **模型使用**：自动匹配远端模型能力，直接进行**对话（支持 VLM 传图）/ 生图 / 生视频**，历史记录和作品自动保存到本地 `outputs/` 目录。
 3. **LoRA 训练**：提交 `llm_lora` / `image_lora` 后台训练任务、查看步数/Loss/远端日志，训练完成后一键「注册 LoRA」回流到模型库测试。
 
@@ -106,7 +106,7 @@ make web
 uv run cws doctor --json                     # 本机环境体检
 uv run cws usage --json                      # 查询 CCU 余额与消耗速率
 uv run cws model list                        # 查看 models.yaml 模型清单
-uv run cws model download qwen2.5-7b         # 用 0 CCU 免费 CPU 预下载到 Google Drive（下完自动关机）
+uv run cws model download qwen2.5-7b         # 用低耗 CPU (~0.08 CCU/h) 预下载到 Google Drive（下完自动关机）
 uv run cws model deploy qwen2.5-7b --gpu L4  # 开 L4 -> 拷本地 NVMe -> 启 runner -> 建隧道并保活
 ```
 
@@ -132,7 +132,7 @@ uv run cws use video "A drone flying smoothly over snow mountains at sunrise" --
 ### LoRA 微调与回流
 
 ```bash
-# 1) 0 CCU CPU 上传本地 JSONL 或图片目录到 Drive
+# 1) 用低耗 CPU (~0.08 CCU/h) 上传本地 JSONL 或图片目录到 Drive
 uv run cws train dataset-upload ./my_sft.jsonl --name my-sft-v1 --json
 
 # 2) 启动后台训练（Checkpoint 与最终权重自动回存 Drive）

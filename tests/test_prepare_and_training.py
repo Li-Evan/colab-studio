@@ -1092,3 +1092,175 @@ def test_scan_uses_exec_not_ssh_and_deploy_pauses_conflicting_tunnel_with_t4_ggu
     assert tunnel_stop_before_ssh == [0]
     launch_calls = [payload[1] for kind, payload in cli.calls if kind == "ssh_run" and len(payload[1]) >= 16]
     assert launch_calls and launch_calls[-1][15] == "gguf/base-v7-Q8_0.gguf"
+
+
+def test_concurrent_downloads_serialize_support_queue_cancel_and_stream_progress(tmp_path: Path) -> None:
+    import threading
+
+    from colab_studio.colab_cli import TaskCancelledError
+
+    models_file = tmp_path / "models.yaml"
+    models_file.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg = load_settings(models_file=models_file, state_dir=tmp_path / "state", output_dir=tmp_path / "out")
+    reg = ModelRegistry(models_file)
+    meter = BillingMeter(cfg.state_dir)
+    tun = FakeTunnelManager()
+
+    in_flight = 0
+    max_concurrent = 0
+    count_lock = threading.Lock()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    class _StreamingFakeClient(FakeColabClient):
+        def ssh_run(
+            self,
+            session: str,
+            bash_script: str,
+            *,
+            args: tuple[str, ...] = (),
+            timeout: float = 300,
+            check: bool = True,
+            cancel_event: threading.Event | None = None,
+            on_line: Any = None,
+            heartbeat_sec: float | None = None,
+            on_heartbeat: Any = None,
+        ) -> Any:
+            nonlocal in_flight, max_concurrent
+            with count_lock:
+                in_flight += 1
+                max_concurrent = max(max_concurrent, in_flight)
+            try:
+                if "download" in bash_script:
+                    first_entered.set()
+                    if args[2] == "pony-v7":
+                        release_first.wait(timeout=5.0)
+                    if on_line is not None:
+                        on_line("[progress] 已下载 1.50 GB（3 个文件，平均 95.0 MB/s，已耗时 16s）...")
+                        on_line("CWS_JSON_START")
+                        on_line('{"ok": true}')
+                        on_line("CWS_JSON_END")
+                return super().ssh_run(session, bash_script, args=args, timeout=timeout, check=check)
+            finally:
+                with count_lock:
+                    in_flight -= 1
+
+    cli = _StreamingFakeClient()
+    ws = WorkstationManager(cfg, reg, cli, meter, tun)
+
+    logs_1: list[str] = []
+    logs_2: list[str] = []
+    logs_3: list[str] = []
+    errors: list[BaseException] = []
+    cancel_3 = threading.Event()
+    err_3: list[BaseException] = []
+
+    t1 = threading.Thread(target=lambda: ws.download_model("pony-v7", require_cpu=True, log=logs_1.append))
+    t2 = threading.Thread(
+        target=lambda: _capture(errors, lambda: ws.download_model("qwen2.5-7b", require_cpu=True, log=logs_2.append))
+    )
+    t3 = threading.Thread(
+        target=lambda: _capture(
+            err_3, lambda: ws.download_model("sdxl-base", require_cpu=True, cancel_event=cancel_3, log=logs_3.append)
+        )
+    )
+
+    def _capture(bucket: list[BaseException], fn: Any) -> None:
+        try:
+            fn()
+        except BaseException as exc:  # noqa: BLE001
+            bucket.append(exc)
+
+    t1.start()
+    assert first_entered.wait(timeout=5.0)
+    t2.start()
+    t3.start()
+    time.sleep(0.15)
+    # Cancel queued task #3 while task #1 is still running: must abort immediately!
+    cancel_3.set()
+    t3.join(timeout=3.0)
+    assert len(err_3) == 1 and isinstance(err_3[0], TaskCancelledError)
+
+    # Release task #1 so task #2 runs next sequentially
+    release_first.set()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert not errors
+    assert max_concurrent == 1, "Concurrent downloads on the same prep session MUST serialize!"
+    assert any("已下载 1.50 GB" in line for line in logs_1)
+    assert not any("CWS_JSON_START" in line or '{"ok": true}' in line for line in logs_1)
+    assert any("已自动加入队列等待" in line for line in logs_2)
+
+
+def test_drive_sync_progress_writes_to_stderr_only_never_corrupting_stdout_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Progress output must go strictly to stderr so even a slow progress scan can never interleave with stdout JSON."""
+    import argparse
+    import types
+
+    from colab_studio.prepare import extract_cws_json
+    from remote import drive_sync
+
+    dest = tmp_path / "models" / "demo"
+    dest.parent.mkdir(parents=True)
+
+    def _fake_snapshot_download(**kwargs: Any) -> str:
+        local_dir = Path(kwargs["local_dir"])
+        (local_dir / "weights.bin").write_bytes(b"abc123")
+        return str(local_dir)
+
+    fake_hf = types.SimpleNamespace(snapshot_download=_fake_snapshot_download)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    drive_sync.cmd_download(
+        argparse.Namespace(
+            repo_id="org/demo",
+            model_key="demo",
+            dest=str(dest),
+            allowed_dst_root=str(tmp_path / "models"),
+            hf_token_file="",
+            revision="",
+            allow_pattern=[],
+            workers=2,
+        )
+    )
+    captured = capsys.readouterr()
+    assert "[progress]" in captured.err
+    assert "[progress]" not in captured.out
+    assert "[drive_sync]" not in captured.out
+    parsed = extract_cws_json(captured.out, captured.err)
+    assert parsed["ok"] is True
+    assert parsed["manifest"]["model_key"] == "demo"
+
+
+def test_require_cpu_download_rejects_contradictory_cpu_hardware_with_gpu_variant(tmp_path: Path) -> None:
+    """Round 3 High: `Hardware: CPU | Variant: GPU` (unknown accelerator fallback) must NEVER pass `require_cpu=True`."""
+    models_file = tmp_path / "models.yaml"
+    models_file.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg = load_settings(models_file=models_file, state_dir=tmp_path / "state", output_dir=tmp_path / "out")
+    reg = ModelRegistry(models_file)
+    cli = FakeColabClient()
+    cli.sessions_map["cws-prep"] = SessionInfo(
+        name="cws-prep", exists=True, endpoint="gpu-mystery-1", hardware="CPU", variant="GPU"
+    )
+    ws = WorkstationManager(cfg, reg, cli, BillingMeter(cfg.state_dir), FakeTunnelManager())
+
+    # 1) Explicit named session with Hardware=CPU & Variant=GPU -> BLOCKED (both with require_cpu=True and allow_gpu_download=True)!
+    with pytest.raises(ColabCLIError, match="已拦截付费下载"):
+        ws.download_model("pony-v7", session="cws-prep", require_cpu=True)
+    with pytest.raises(ColabCLIError, match="未收录在工作站 GPU 目录"):
+        ws.download_model("pony-v7", session="cws-prep", require_cpu=False, allow_gpu_download=True)
+
+    # 1b) Round 5 Medium: Unlisted accelerator such as TPU V6E1 MUST raise clean ColabCLIError (never ValueError!)
+    cli.sessions_map["tpu-box"] = SessionInfo(
+        name="tpu-box", exists=True, endpoint="tpu-v6e1-1", hardware="V6E1", variant="TPU"
+    )
+    for allow_flag in (False, True):
+        with pytest.raises(ColabCLIError, match="未收录在工作站 GPU 目录"):
+            ws.download_model("pony-v7", session="tpu-box", require_cpu=False, allow_gpu_download=allow_flag)
+
+    # 2) Default session omitted -> skips contradictory `cws-prep` and selects a clean CPU session `cws-prep-cpu`!
+    res = ws.download_model("pony-v7", require_cpu=True)
+    assert res["session"] == "cws-prep-cpu"

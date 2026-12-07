@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -252,8 +253,51 @@ def cmd_download(args: argparse.Namespace) -> None:
     rev_dir.mkdir(parents=True, exist_ok=True)
 
     start = time.perf_counter()
+    stop_progress = threading.Event()
+
+    def _scan_dir_progress(root: Path) -> tuple[int, int]:
+        total = 0
+        count = 0
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+            if stop_progress.is_set():
+                break
+            for fname in filenames:
+                if stop_progress.is_set():
+                    break
+                if fname.endswith((".lock", ".metadata")):
+                    continue
+                try:
+                    st = os.lstat(os.path.join(dirpath, fname))
+                except OSError:
+                    continue
+                if st.st_size > 0:
+                    total += st.st_size
+                    count += 1
+        return total, count
+
+    def _progress_worker() -> None:
+        last_bytes = -1
+        last_emit = start
+        while not stop_progress.wait(5.0):
+            cur_bytes, cur_files = _scan_dir_progress(rev_dir)
+            if stop_progress.is_set():
+                break
+            now = time.perf_counter()
+            elapsed_s = max(1.0, now - start)
+            if cur_bytes != last_bytes or (now - last_emit) >= 15.0:
+                last_bytes = cur_bytes
+                last_emit = now
+                gb = cur_bytes / (1024**3)
+                speed_mb = (cur_bytes / (1024**2)) / elapsed_s
+                print(
+                    f"[progress] 已下载 {gb:.2f} GB（{cur_files} 个文件，平均 {speed_mb:.1f} MB/s，已耗时 {int(elapsed_s)}s）...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    progress_thread = threading.Thread(target=_progress_worker, daemon=True)
     try:
-        print(f"[drive_sync] downloading {args.repo_id} -> {rev_dir}", flush=True)
+        print(f"[drive_sync] downloading {args.repo_id} -> {rev_dir}", file=sys.stderr, flush=True)
         snapshot_kwargs: dict[str, Any] = {
             "repo_id": args.repo_id,
             "local_dir": str(rev_dir),
@@ -266,7 +310,18 @@ def cmd_download(args: argparse.Namespace) -> None:
         if args.allow_pattern:
             snapshot_kwargs["allow_patterns"] = args.allow_pattern
 
-        snapshot_download(**snapshot_kwargs)
+        progress_thread.start()
+        try:
+            snapshot_download(**snapshot_kwargs)
+        finally:
+            stop_progress.set()
+            progress_thread.join(timeout=2.0)
+
+        print(
+            "[progress] 权重下载完成，正在计算文件 SHA-256 校验清单并写入 Google Drive...",
+            file=sys.stderr,
+            flush=True,
+        )
         inventory, total_bytes = build_inventory(rev_dir, workers=args.workers)
         if not inventory or total_bytes == 0:
             raise RuntimeError(f"下载完成但目录 {rev_dir} 为空，请检查仓库权限或 HF_TOKEN")
@@ -411,6 +466,7 @@ def cmd_stage(args: argparse.Namespace) -> None:
         )
 
     start = time.perf_counter()
+    print("[progress] 正在校验 Google Drive 缓存文件完整性...", file=sys.stderr, flush=True)
     live_inventory, total_bytes = build_inventory(src_dir, workers=args.workers)
     if not live_inventory:
         raise RuntimeError(f"云盘源目录为空: {src_dir}")
@@ -452,8 +508,15 @@ def cmd_stage(args: argparse.Namespace) -> None:
 
     copied_files = 0
     skipped_files = 0
+    done_bytes = 0
+    last_stage_emit = time.perf_counter()
     migrated_legacy_bak: Path | None = None
     tmp_link: Path | None = None
+    print(
+        f"[progress] 校验通过（{total_bytes / (1024**3):.2f} GB，共 {len(live_inventory)} 个文件），正在并行拷贝到本地 NVMe...",
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             futures = [
@@ -470,11 +533,21 @@ def cmd_stage(args: argparse.Namespace) -> None:
                 for rel, meta in live_inventory.items()
             ]
             for fut in concurrent.futures.as_completed(futures):
-                copied, _ = fut.result()
+                copied, fbytes = fut.result()
+                done_bytes += fbytes
                 if copied:
                     copied_files += 1
                 else:
                     skipped_files += 1
+                now = time.perf_counter()
+                if (now - last_stage_emit) >= 5.0:
+                    last_stage_emit = now
+                    pct = (done_bytes * 100.0 / total_bytes) if total_bytes > 0 else 100.0
+                    print(
+                        f"[progress] NVMe 同步中：{done_bytes / (1024**3):.2f}/{total_bytes / (1024**3):.2f} GB（{pct:.0f}%，{copied_files + skipped_files}/{len(live_inventory)} 文件）...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
         # Write verified manifest reflecting the exact staged files
         staged_manifest = dict(manifest) if manifest else {}

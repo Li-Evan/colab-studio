@@ -155,6 +155,7 @@
       gap: 14px; flex-wrap: wrap;
     }
     .machine-card.connected { border-color: rgba(34,197,94,.42); background: linear-gradient(135deg, rgba(34,197,94,.06), var(--surface-2)); }
+    .machine-card.booting { border-color: rgba(79,140,255,.45); background: linear-gradient(135deg, rgba(79,140,255,.08), var(--surface-2)); }
     .machine-main { display: flex; flex-direction: column; gap: 5px; min-width: 240px; flex: 1; }
     .machine-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .machine-name { font-weight: 600; font-size: 14px; }
@@ -537,7 +538,7 @@
         <details class="subtle-details">
           <summary>命令行 / Agent 上传数据集与训练指令</summary>
           <div class="details-body">
-            <div class="code-snippet"># 1. 用 0 算力免费 CPU 上传本地数据到 Google Drive
+            <div class="code-snippet"># 1. 用低耗 CPU (~0.08 CCU/h) 上传本地数据到 Google Drive
 cws train dataset-upload ./my_data.jsonl --name demo-sft --json
 
 # 2. 启动后台 LoRA 训练（自动同步回 Drive + 保活）
@@ -639,8 +640,8 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
     </div>
     <div id="deployGuardBox" style="display:none;margin-bottom:10px;"></div>
     <div id="dpPreDownloadWrap" style="display:none;margin-bottom:10px;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-      <span class="muted">建议先用免费 CPU 机把权重存进 Google Drive，再秒级部署到高价 GPU：</span>
-      <button class="btn btn-ok btn-sm" id="btnPreDownloadFromDeploy" type="button">先 0 算力免费下载到网盘</button>
+      <span class="muted">建议先用低耗 CPU (~0.08 CCU/h) 把权重存进 Google Drive，再秒级部署到高价 GPU：</span>
+      <button class="btn btn-ok btn-sm" id="btnPreDownloadFromDeploy" type="button">先用低耗 CPU 预下载到网盘</button>
     </div>
     <label id="dpForceWrap" style="display:none;align-items:center;gap:7px;font-size:12.5px;color:#fca5a5;margin-bottom:10px;">
       <input type="checkbox" id="dpForceGpu" /> 我已了解风险，强制继续部署
@@ -863,6 +864,14 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       consentPopupBlocked: false,
       consentPollTimer: null,
       consentAutoCloseTimer: null,
+      lastLiveMachineRefresh: 0,
+      machinesReqSeq: 0,
+      activeMachinesReqSeq: 0,
+      usageReqSeq: 0,
+      activeUsageReqSeq: 0,
+      tasksReqSeq: 0,
+      activePollTasksSeq: 0,
+      pendingSessionNames: new Set(),
     };
 
     function nowClock() {
@@ -874,6 +883,44 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       try {
         return new Date(iso).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
       } catch { return ''; }
+    }
+
+    function formatElapsedSeconds(iso) {
+      if (!iso) return '';
+      const ts = Date.parse(iso);
+      if (Number.isNaN(ts)) return '';
+      const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+      if (sec < 60) return `${sec}s`;
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}m ${String(s).padStart(2, '0')}s`;
+    }
+
+    function summarizeError(raw, maxLen = 110) {
+      const text = String(raw || '').replace(/\r/g, '').trim();
+      if (!text) return '请查看下方日志';
+      const firstLine = text.split('\n').map(l => l.trim()).find(Boolean) || text;
+      if (firstLine.length <= maxLen && !text.includes('\n')) return firstLine;
+      const clipped = firstLine.length > maxLen ? `${firstLine.slice(0, maxLen)}...` : firstLine;
+      return `${clipped}（详情见下方日志）`;
+    }
+
+    function isUnknownVariantGpu(s) {
+      const hw = String(s?.hardware || '').trim().toUpperCase();
+      const variant = String(s?.variant || '').trim().toUpperCase();
+      return (variant === 'GPU' || variant === 'TPU') && (!hw || hw === 'CPU' || !gpuSpec(hw));
+    }
+
+    function isLowCostCpu(hw, sp = null) {
+      if (String(hw || '').toUpperCase() === 'CPU') return true;
+      return Boolean(sp && Number(sp.ccu_per_hour) <= 0.2);
+    }
+
+    function formatRateBadgeText(hw, sp = null) {
+      if (!sp) return String(hw || '').toUpperCase() === 'CPU' ? '~0.08 CCU/h 低耗' : '计费中';
+      const r = Number(sp.ccu_per_hour);
+      if (isLowCostCpu(hw, sp)) return r > 0 ? `~${r} CCU/h 低耗` : '低耗 CPU';
+      return `${r} CCU/h`;
     }
 
     function showToast(msg, type = 'ok') {
@@ -961,6 +1008,10 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       const lower = (gpu || 't4').toLowerCase();
       const base = lower === 'cpu' ? (state.overview?.defaults?.prep_session || 'cws-prep') : `gpu-${lower}`;
       const used = new Set((state.machines || []).map(s => s.name));
+      (state.tasks || []).forEach(t => {
+        if (t.status === 'running' && t.meta?.session) used.add(t.meta.session);
+      });
+      state.pendingSessionNames.forEach(name => used.add(name));
       if (!used.has(base)) return base;
       for (let i = 1; i < 50; i += 1) {
         const cand = `${base}-${i}`;
@@ -1191,7 +1242,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         if (g.vram_gb) nameWrap.appendChild(el('span', 'muted', `${g.vram_gb}GB`));
         if (g.name === recommendedGpu) nameWrap.appendChild(el('span', 'badge ok', '推荐'));
         if (g.ccu_per_hour >= 8.0) nameWrap.appendChild(el('span', 'badge warn', '高费率'));
-        const priceText = g.ccu_per_hour === 0 ? '免费 0/h' : `${g.ccu_per_hour} CCU/h`;
+        const priceText = isLowCostCpu(g.name, g) ? `约 ${g.ccu_per_hour} CCU/h · 低耗` : `${g.ccu_per_hour} CCU/h`;
         const price = el('span', `gpu-card-price${g.ccu_per_hour >= 8.0 ? ' high' : ''}`, priceText);
         top.append(nameWrap, price);
         const desc = el('div', 'gpu-card-desc', g.summary || '');
@@ -1211,6 +1262,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
     }
 
     async function loadOverview() {
+      const taskSeq = (state.tasksReqSeq += 1);
       const data = await api('/api/v1/overview');
       state.overview = data;
       state.models = data.models || [];
@@ -1241,12 +1293,14 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       if (prevTr && trainable.some(m => m.key === prevTr)) trModelSel.value = prevTr;
       syncTrainBadge();
 
-      state.tasks = data.tasks || [];
-      if (!state.tasksInitialized) {
-        state.tasksInitialized = true;
-        state.tasks.forEach(t => {
-          if (t.status !== 'running') state.notifiedTerminalTaskIds.add(t.id);
-        });
+      if (taskSeq === state.tasksReqSeq) {
+        state.tasks = data.tasks || [];
+        if (!state.tasksInitialized) {
+          state.tasksInitialized = true;
+          state.tasks.forEach(t => {
+            if (t.status !== 'running') state.notifiedTerminalTaskIds.add(t.id);
+          });
+        }
       }
       renderHealthHeader();
       renderMachines();
@@ -1289,7 +1343,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         if (!d.colab_cli?.installed) issues.push('未安装 google-colab-cli');
         if (!d.ssh_key?.ready) issues.push('缺少 SSH 密钥 (~/.ssh/id_ed25519)');
         if (d.colab_cli?.installed && !d.colab_ext?.installed) issues.push('未安装 colab-ext（无法挂载 Google Drive）');
-        if (d.colab_ext?.installed && !d.drive_consent?.authorized) issues.push('尚未授权 Google Drive（授权后才能免费预存大模型到网盘和保存训练结果）');
+        if (d.colab_ext?.installed && !d.drive_consent?.authorized) issues.push('尚未授权 Google Drive（授权后才能用低耗 CPU 预存大模型到网盘和保存训练结果）');
 
         textEl.textContent = issues.join('；') || '本机环境存在未就绪项';
         actionsEl.replaceChildren();
@@ -1307,9 +1361,13 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       }
     }
 
-    async function loadMachines() {
+    async function loadMachines({ periodic = false } = {}) {
+      if (periodic && state.activeMachinesReqSeq !== 0) return;
+      const seq = (state.machinesReqSeq += 1);
+      state.activeMachinesReqSeq = seq;
       try {
         const data = await api('/api/v1/machines');
+        if (seq !== state.machinesReqSeq) return;
         state.machinesLoaded = true;
         state.tunnel = data.tunnel || null;
         state.machines = data.available ? (data.sessions || []) : [];
@@ -1317,8 +1375,11 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         renderMachines();
         renderModelsTable();
       } catch (e) {
+        if (seq !== state.machinesReqSeq) return;
         state.machinesError = `查询失败（${nowClock()}）：${e.message}`;
         renderMachines();
+      } finally {
+        if (state.activeMachinesReqSeq === seq) state.activeMachinesReqSeq = 0;
       }
     }
 
@@ -1352,8 +1413,18 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       }
 
       const sessions = state.machines || [];
+      const runningLifecycleTasks = (state.tasks || []).filter(t =>
+        t.status === 'running'
+        && (t.kind === 'machine_up' || t.kind === 'model_deploy')
+        && t.meta?.session
+      );
+      const runningTaskBySession = new Map();
+      runningLifecycleTasks.forEach(t => {
+        if (!runningTaskBySession.has(t.meta.session)) runningTaskBySession.set(t.meta.session, t);
+      });
+      const bootingTasks = runningLifecycleTasks.filter(t => !sessions.some(s => s.name === t.meta.session));
       const rate = state.usage?.rate_ccu_per_hour;
-      if (!sessions.length) {
+      if (!sessions.length && !bootingTasks.length) {
         const billingConflict = state.usageLoaded && rate != null && Number(rate) > 0;
         if (!state.usageLoaded) {
           summaryBadge.className = 'badge';
@@ -1389,7 +1460,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           const sp = gpuSpec(gName);
           if (!sp) return;
           const label = gName === 'CPU'
-            ? '开免费 CPU（0/h）'
+            ? `开低耗 CPU（~${sp.ccu_per_hour}/h）`
             : `开一台 ${gName}（${sp.vram_gb}GB · ${sp.ccu_per_hour}/h${gName === defGpu ? ' · 推荐' : ''}）`;
           quick.appendChild(makeButton(label, gName === defGpu ? 'btn btn-primary btn-sm' : 'btn btn-sm', () => quickStartGpu(gName)));
         });
@@ -1398,13 +1469,22 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         return;
       }
 
-      const paidCount = sessions.filter(s => (s.hardware || 'CPU').toUpperCase() !== 'CPU').length;
-      if (paidCount > 0 || (rate != null && rate > 0)) {
+      const paidCount = sessions.filter(s => (s.hardware || 'CPU').toUpperCase() !== 'CPU' || isUnknownVariantGpu(s)).length;
+      const hasUnknownGpu = sessions.some(s => isUnknownVariantGpu(s));
+      const bootNote = bootingTasks.length ? ` · ${bootingTasks.length} 台开启中` : '';
+      if (!sessions.length && bootingTasks.length) {
+        summaryBadge.className = 'badge running';
+        summaryBadge.textContent = `${bootingTasks.length} 台开启中...`;
+      } else if (paidCount > 0 || (rate != null && Number(rate) > 0.25)) {
         summaryBadge.className = 'badge warn';
-        summaryBadge.textContent = `${sessions.length} 台运行中${rate != null ? ` · ${Number(rate).toFixed(2)} CCU/h` : ''}`;
+        const ratePart = hasUnknownGpu
+          ? (rate != null ? ` · 费率待核验（账户读数 ${Number(rate).toFixed(2)} CCU/h）` : ' · 费率待核验')
+          : (rate != null ? ` · ${Number(rate).toFixed(2)} CCU/h` : '');
+        summaryBadge.textContent = `${sessions.length} 台运行中${bootNote}${ratePart}`;
       } else {
         summaryBadge.className = 'badge ok';
-        summaryBadge.textContent = `${sessions.length} 台免费 CPU · 0 CCU/h`;
+        const rateStr = rate != null ? `${Number(rate).toFixed(2)} CCU/h` : `~${gpuSpec('CPU')?.ccu_per_hour ?? 0.08} CCU/h`;
+        summaryBadge.textContent = `${sessions.length} 台低耗 CPU${bootNote} · ${rateStr}`;
       }
 
       const list = el('div', 'machines-grid');
@@ -1412,25 +1492,80 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       const h = state.health;
       const modelLabel = getRunningModelLabel();
 
+      bootingTasks.forEach(bt => {
+        const bSess = bt.meta?.session || '新机器';
+        const bGpu = (bt.meta?.gpu || bt.meta?.target_gpu || 'GPU').toUpperCase();
+        const bSp = gpuSpec(bGpu);
+        const card = el('div', 'machine-card booting');
+        const mainCol = el('div', 'machine-main');
+        const head = el('div', 'machine-head');
+        head.appendChild(el('span', 'dot loading'));
+        head.appendChild(el('span', 'machine-name', bSess));
+        head.appendChild(el('span', 'badge', `${bGpu}${bSp?.vram_gb ? ` · ${bSp.vram_gb}GB` : ''}`));
+        const elapsed = formatElapsedSeconds(bt.created_at);
+        head.appendChild(el('span', 'badge running', `开启中${elapsed ? ` · ${elapsed}` : ''}`));
+        const lastLog = Array.isArray(bt.logs) && bt.logs.length ? bt.logs[bt.logs.length - 1] : '正在向 Google Colab 申请硬件资源...';
+        mainCol.append(head, el('div', 'machine-sub muted', lastLog));
+
+        const actCol = el('div', 'machine-actions');
+        actCol.appendChild(makeButton('查看日志', 'btn btn-sm', () => openActivityForTask(bt.id)));
+        if (bt.cancellable) {
+          actCol.appendChild(makeButton('取消开启', 'btn btn-danger btn-sm', ev => cancelTaskById(bt.id, ev.currentTarget)));
+        }
+        card.append(mainCol, actCol);
+        list.appendChild(card);
+      });
+
       sessions.forEach(s => {
         const hw = (s.hardware || 'CPU').toUpperCase();
-        const sp = gpuSpec(hw);
-        const isCpu = hw === 'CPU';
+        const variant = String(s.variant || '').trim().toUpperCase();
+        const isAnonymous = !s.name || s.name === '?';
+        const unknownGpu = isUnknownVariantGpu(s);
+        const sp = unknownGpu ? null : gpuSpec(hw);
+        const isCpu = hw === 'CPU' && !unknownGpu;
         const { isManaged: isManagedConnected, isExternal: isExternalConnected, isConnected } = isSessionConnected(s);
+        const activeLifecycleTask = isAnonymous ? null : (runningTaskBySession.get(s.name) || null);
 
-        const card = el('div', `machine-card${isConnected ? ' connected' : ''}`);
+        const card = el('div', `machine-card${activeLifecycleTask ? ' booting' : isConnected ? ' connected' : ''}`);
         const mainCol = el('div', 'machine-main');
 
         const head = el('div', 'machine-head');
-        head.appendChild(el('span', `dot ${isConnected && h?.status === 'ready' ? 'ready' : isConnected && h?.status === 'loading' ? 'loading' : 'warn'}`));
-        head.appendChild(el('span', 'machine-name', s.name));
-        head.appendChild(el('span', 'badge', `${hw}${sp?.vram_gb ? ` · ${sp.vram_gb}GB` : ''}`));
-        head.appendChild(el('span', `badge ${sp && sp.ccu_per_hour > 0 ? 'warn' : 'ok'}`, sp ? (sp.ccu_per_hour === 0 ? '0 CCU/h 免费' : `${sp.ccu_per_hour} CCU/h`) : '计费中'));
+        const dotCls = activeLifecycleTask
+          ? 'loading'
+          : isConnected && h?.status === 'ready'
+            ? 'ready'
+            : isConnected && h?.status === 'loading'
+              ? 'loading'
+              : 'warn';
+        head.appendChild(el('span', `dot ${dotCls}`));
+        head.appendChild(el('span', 'machine-name', isAnonymous ? `匿名实例 (${s.endpoint || '未知'})` : s.name));
+        if (unknownGpu) {
+          head.appendChild(el('span', 'badge warn', `${variant || 'GPU'} · 型号未知`));
+          head.appendChild(el('span', 'badge warn', '费率待核验'));
+        } else {
+          head.appendChild(el('span', 'badge', `${hw}${sp?.vram_gb ? ` · ${sp.vram_gb}GB` : ''}`));
+          head.appendChild(el('span', `badge ${isLowCostCpu(hw, sp) ? 'ok' : 'warn'}`, formatRateBadgeText(hw, sp)));
+        }
+        if (activeLifecycleTask) {
+          const elapsed = formatElapsedSeconds(activeLifecycleTask.created_at);
+          const stageLabel = activeLifecycleTask.kind === 'model_deploy' ? '部署中' : '初始化中';
+          head.appendChild(el('span', 'badge running', `${stageLabel}${elapsed ? ` · ${elapsed}` : ''}`));
+        }
         if (isConnected) head.appendChild(el('span', 'badge ok', '已直连本机'));
 
         let subText = '';
-        if (isCpu) {
-          subText = '免费 CPU 机器，用于 0 算力下载模型到 Google Drive 或上传数据集。';
+        if (activeLifecycleTask) {
+          const lastLog = Array.isArray(activeLifecycleTask.logs) && activeLifecycleTask.logs.length
+            ? activeLifecycleTask.logs[activeLifecycleTask.logs.length - 1]
+            : '正在初始化云端环境与挂载 Google Drive...';
+          subText = lastLog;
+        } else if (unknownGpu) {
+          const stopHint = isAnonymous && s.endpoint ? `；请在终端执行 colab stop -s ${s.endpoint} 释放。` : '，请核对算力消费或直接关机停费。';
+          subText = `${variant || 'GPU'} 型号未知，费率待核验（endpoint: ${s.endpoint || '未知'}）${stopHint}`;
+        } else if (isAnonymous) {
+          subText = `检测到未登记本地会话名的云端实例（endpoint: ${s.endpoint || '未知'}），请在终端执行 colab stop -s ${s.endpoint || '<endpoint>'} 释放。`;
+        } else if (isCpu) {
+          subText = `低耗 CPU 机器（约 ${sp?.ccu_per_hour ?? 0.08} CCU/h），专用于预下载模型到 Google Drive 或上传数据集，比 GPU 省 90%+ 算力。`;
         } else if (isConnected && h?.status === 'ready') {
           const capText = CAP_LABELS[h.capability || 'image'] || '推理';
           subText = `正在运行：${modelLabel}（${capText}${h.dtype ? ` · ${h.dtype}` : ''}）`;
@@ -1441,30 +1576,52 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         } else {
           subText = '机器运行中（未连接到本地），可点击「连接此机器」或直接在下方部署模型。';
         }
-        mainCol.append(head, el('div', 'machine-sub', subText));
+        mainCol.append(head, el('div', activeLifecycleTask ? 'machine-sub muted' : 'machine-sub', subText));
 
         const actCol = el('div', 'machine-actions');
-        if (isConnected && h?.status === 'ready') {
-          actCol.appendChild(makeButton('去使用 →', 'btn btn-primary btn-sm', () => {
-            state.userPickedPlayMode = false;
-            switchTab('playground');
-          }));
-        } else if (!isCpu && !isConnected) {
-          actCol.appendChild(makeButton('连接此机器', 'btn btn-primary btn-sm', ev => quickConnectMachine(s.name, ev.currentTarget)));
-        }
+        if (isAnonymous) {
+          if (s.endpoint) {
+            const stopCmd = `colab stop -s ${s.endpoint}`;
+            actCol.appendChild(makeButton('复制停机命令', 'btn btn-danger btn-sm', async () => {
+              try {
+                await navigator.clipboard.writeText(stopCmd);
+                showToast(`已复制：${stopCmd}`);
+              } catch {
+                showToast(`请在终端运行：${stopCmd}`, 'err');
+              }
+            }));
+          }
+        } else {
+          if (activeLifecycleTask) {
+            actCol.appendChild(makeButton('查看日志', 'btn btn-sm', () => openActivityForTask(activeLifecycleTask.id)));
+            if (activeLifecycleTask.cancellable) {
+              const cancelLabel = activeLifecycleTask.kind === 'model_deploy' ? '取消部署' : '取消开启';
+              actCol.appendChild(makeButton(cancelLabel, 'btn btn-danger btn-sm', ev => cancelTaskById(activeLifecycleTask.id, ev.currentTarget)));
+            }
+          } else if (isConnected && h?.status === 'ready') {
+            actCol.appendChild(makeButton('去使用 →', 'btn btn-primary btn-sm', () => {
+              state.userPickedPlayMode = false;
+              switchTab('playground');
+            }));
+          } else if (!isCpu && !isConnected) {
+            actCol.appendChild(makeButton('连接此机器', 'btn btn-primary btn-sm', ev => quickConnectMachine(s.name, ev.currentTarget)));
+          }
 
-        actCol.appendChild(makeButton('日志', 'btn btn-sm', () => viewMachineLogs(s.name)));
-        const expanded = state.expandedMachineDetails.has(s.name);
-        actCol.appendChild(makeButton(expanded ? '收起详情' : '详情', 'btn btn-ghost btn-sm', () => {
-          if (state.expandedMachineDetails.has(s.name)) state.expandedMachineDetails.delete(s.name);
-          else state.expandedMachineDetails.add(s.name);
-          renderMachines();
-        }));
-        actCol.appendChild(makeButton('关机停费', 'btn btn-danger btn-sm', () => openStopMachineDialog(s)));
+          if (!activeLifecycleTask) {
+            actCol.appendChild(makeButton('日志', 'btn btn-sm', () => viewMachineLogs(s.name)));
+          }
+          const expanded = state.expandedMachineDetails.has(s.name);
+          actCol.appendChild(makeButton(expanded ? '收起详情' : '详情', 'btn btn-ghost btn-sm', () => {
+            if (state.expandedMachineDetails.has(s.name)) state.expandedMachineDetails.delete(s.name);
+            else state.expandedMachineDetails.add(s.name);
+            renderMachines();
+          }));
+          actCol.appendChild(makeButton('关机停费', 'btn btn-danger btn-sm', () => openStopMachineDialog(s)));
+        }
 
         card.append(mainCol, actCol);
 
-        if (expanded) {
+        if (!isAnonymous && state.expandedMachineDetails.has(s.name)) {
           const det = el('div', 'machine-details');
           const infoText = `实例 ID：${s.endpoint || '未知'}${isManagedConnected ? ` · 本地端口 127.0.0.1:${t.local_port}（每 ${t.keepalive_interval}s 自动保活）` : isExternalConnected ? ` · 外部端口 127.0.0.1:${t.local_port}` : ''}`;
           det.appendChild(el('span', 'mono', infoText));
@@ -1545,11 +1702,15 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       }
     }
 
-    async function loadUsage({ notify = false } = {}) {
+    async function loadUsage({ notify = false, periodic = false } = {}) {
+      if (periodic && state.activeUsageReqSeq !== 0) return;
+      const seq = (state.usageReqSeq += 1);
+      state.activeUsageReqSeq = seq;
       const usageEl = document.getElementById('usageText');
       const pill = document.getElementById('usagePill');
       try {
         const u = await api('/api/v1/usage');
+        if (seq !== state.usageReqSeq) return;
         state.usage = u;
         state.usageLoaded = true;
         const bal = u.balance_ccu != null ? `${Number(u.balance_ccu).toFixed(1)} CCU` : '已登录';
@@ -1560,11 +1721,14 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         renderMachines();
         if (notify) showToast(`算力已刷新：余额 ${bal}${rate}`);
       } catch {
+        if (seq !== state.usageReqSeq) return;
         state.usageLoaded = true;
         usageEl.textContent = '算力未登录';
         pill.className = 'pill-btn';
         renderMachines();
         if (notify) showToast('刷新算力失败，请确认 colab 已登录', 'err');
+      } finally {
+        if (state.activeUsageReqSeq === seq) state.activeUsageReqSeq = 0;
       }
     }
 
@@ -1664,6 +1828,15 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           badge.appendChild(el('span', 'dot loading'));
           badge.appendChild(document.createTextNode(activeTask.kind === 'model_download' ? '下载到网盘中...' : '部署中...'));
           tdStatus.appendChild(badge);
+          const lastLine = Array.isArray(activeTask.logs) && activeTask.logs.length
+            ? activeTask.logs[activeTask.logs.length - 1].replace(/^\[[^\]]+\]\s*/, '').trim()
+            : '';
+          if (lastLine) {
+            const sub = el('div', 'muted', lastLine.length > 42 ? `${lastLine.slice(0, 42)}...` : lastLine);
+            sub.style.marginTop = '4px';
+            sub.title = lastLine;
+            tdStatus.appendChild(sub);
+          }
         } else if (cached) {
           const prefix = m.lora_path ? '✓ 底座已下载' : '✓ 已下载';
           tdStatus.appendChild(el('span', `badge ${cached.stale ? 'warn' : 'ok'}`, `${prefix} (${cached.size_gb}GB)`));
@@ -1675,7 +1848,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           tdStatus.appendChild(sub);
         } else if (cacheMismatch) {
           tdStatus.appendChild(el('span', 'badge warn', '缓存版本不匹配'));
-          const sub = el('div', 'muted', '建议点「免费下载」更新底座缓存');
+          const sub = el('div', 'muted', '建议点「CPU 预下载」更新底座缓存');
           sub.style.marginTop = '4px';
           tdStatus.appendChild(sub);
         } else if (cacheEntry?.status === 'error') {
@@ -1707,12 +1880,12 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
             switchTab('playground');
           }));
         } else if (cached) {
-          tdAct.appendChild(makeButton(m.lora_path ? '更新底座' : '更新缓存', 'btn btn-ghost btn-sm', () => triggerDownload(cacheKey)));
+          tdAct.appendChild(makeButton(m.lora_path ? '更新底座' : '更新缓存', 'btn btn-ghost btn-sm', () => confirmRedownload(m, cacheKey, cached)));
           tdAct.appendChild(makeButton('一键部署', 'btn btn-primary btn-sm', () => openDeployModal(m.key)));
         } else {
           if (state.driveAuthorized) {
-            const dlBtn = makeButton(m.lora_path ? '下载底座' : '免费下载', 'btn btn-sm', () => triggerDownload(cacheKey));
-            dlBtn.title = '用 0 算力免费 CPU 提前下载到 Google Drive，以后开机秒加载';
+            const dlBtn = makeButton(m.lora_path ? '下载底座' : 'CPU 预下载', 'btn btn-sm', () => startDownloadWithConfirm(cacheKey, m));
+            dlBtn.title = '用低耗 CPU (~0.08 CCU/h) 提前下载到 Google Drive，省 90%+ GPU 算力，以后开机秒加载';
             tdAct.appendChild(dlBtn);
           }
           tdAct.appendChild(makeButton('直接部署', 'btn btn-primary btn-sm', () => openDeployModal(m.key)));
@@ -1831,28 +2004,33 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       document.getElementById('activityDock').classList.remove('visible');
     });
 
-    document.getElementById('btnCancelActiveTask').addEventListener('click', async () => {
-      const taskId = state.selectedTaskId;
+    async function cancelTaskById(taskId, btnEl = null) {
       if (!taskId) return;
-      const btn = document.getElementById('btnCancelActiveTask');
-      btn.disabled = true;
-      btn.textContent = '取消中...';
+      const origLabel = btnEl ? btnEl.textContent : '';
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = '取消中...'; }
       try {
         await api(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
         showToast('已发送取消请求，正在安全清理...');
         await pollTasks();
       } catch (e) {
-        showToast(`无法取消：${e.message}`, 'err');
+        showToast(`无法取消：${summarizeError(e.message)}`, 'err');
       } finally {
-        btn.disabled = false;
-        btn.textContent = '取消任务';
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = origLabel || '取消任务'; }
       }
+    }
+
+    document.getElementById('btnCancelActiveTask').addEventListener('click', () => {
+      cancelTaskById(state.selectedTaskId, document.getElementById('btnCancelActiveTask'));
     });
 
-    async function pollTasks() {
+    async function pollTasks({ periodic = false } = {}) {
+      if (periodic && state.activePollTasksSeq !== 0) return;
+      const seq = (state.tasksReqSeq += 1);
       const statusEl = document.getElementById('taskPollStatus');
+      state.activePollTasksSeq = seq;
       try {
         const list = await api('/api/v1/tasks');
+        if (seq !== state.tasksReqSeq) return;
         statusEl.textContent = '';
         if (!state.tasksInitialized) {
           state.tasksInitialized = true;
@@ -1867,9 +2045,15 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         state.tasks = list;
 
         renderActivityDock();
+        renderMachines();
         renderModelsTable();
         if (state.selectedTaskId && !state.activityCustomView && list.length) {
           await pollSelectedTask();
+        }
+        if (nextRunning.size > 0 && (Date.now() - state.lastLiveMachineRefresh > 9000)) {
+          state.lastLiveMachineRefresh = Date.now();
+          loadMachines({ periodic: true });
+          loadUsage({ periodic: true });
         }
         if (finishedNow.length) {
           const failedList = finishedNow.filter(t => t.status === 'failed');
@@ -1880,7 +2064,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           const doneStop = finishedNow.find(t => t.kind === 'machine_stop' && t.status === 'succeeded');
           if (failedList.length === 1) {
             const f = failedList[0];
-            showToast(`${f.title} 失败：${f.error || '请查看下方日志并核对机器状态'}`, 'err');
+            showToast(`${f.title} 失败：${summarizeError(f.error)}`, 'err');
             openActivityForTask(f.id);
           } else if (failedList.length > 1) {
             showToast(`${failedList.length} 个任务失败（${failedList.map(x => x.title).join('、')}），请查看下方日志`, 'err');
@@ -1899,7 +2083,10 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           await Promise.allSettled([loadOverview(), loadMachines(), loadUsage(), loadHealth(), loadDoctor()]);
         }
       } catch (e) {
+        if (seq !== state.tasksReqSeq) return;
         statusEl.textContent = `日志刷新失败（${nowClock()}）：${e.message}`;
+      } finally {
+        if (state.activePollTasksSeq === seq) state.activePollTasksSeq = 0;
       }
     }
 
@@ -1913,7 +2100,10 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         if (t.error && !lines.some(line => line.includes(t.error))) {
           lines.push(`[${t.status === 'cancelled' ? '取消说明' : '错误'}] ${t.error}`);
         }
-        document.getElementById('taskLogBox').textContent = lines.join('\n') || '等待输出...';
+        const box = document.getElementById('taskLogBox');
+        const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 36;
+        box.textContent = lines.join('\n') || '等待输出...';
+        if (nearBottom) box.scrollTop = box.scrollHeight;
       } catch {
         // Retain last rendered logs quietly.
       }
@@ -1927,7 +2117,9 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       const mount = document.getElementById('smMountDrive').checked;
       const box = document.getElementById('smSummaryBox');
       if (!sp) return;
-      const costDesc = sp.ccu_per_hour === 0 ? '完全免费（0 CCU/h）' : `约 ${sp.ccu_per_hour} CCU/h`;
+      const costDesc = isLowCostCpu(sp.name, sp)
+        ? `低耗约 ${sp.ccu_per_hour} CCU/h（比 GPU 省 90%+）`
+        : `约 ${sp.ccu_per_hour} CCU/h`;
       const mountDesc = mount ? '自动挂载 Google Drive' : '不挂载网盘';
       box.textContent = `将新开一台 ${sp.name}${sp.vram_gb ? ` (${sp.vram_gb}GB)` : ''}，费率 ${costDesc}，机器名「${sess}」，${mountDesc}。`;
     }
@@ -1963,16 +2155,30 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
     document.getElementById('smMountDrive').addEventListener('change', updateStartMachineSummary);
     document.getElementById('btnCancelStartMachine').addEventListener('click', () => document.getElementById('startMachineDialog').close());
 
+    function registerSubmittedTask(task) {
+      if (!task || !task.id) return;
+      state.tasksReqSeq += 1;
+      const idx = state.tasks.findIndex(x => x.id === task.id);
+      if (idx >= 0) state.tasks[idx] = task;
+      else state.tasks.unshift(task);
+      renderMachines();
+      renderModelsTable();
+      renderActivityDock();
+    }
+
     async function quickStartGpu(gpu) {
       const session = suggestUniqueSessionName(gpu);
+      state.pendingSessionNames.add(session);
       try {
         const t = await api('/api/v1/machines/up', {
           method: 'POST',
           body: JSON.stringify({ session, gpu, mount_drive: state.driveAuthorized }),
         });
+        registerSubmittedTask(t);
         showToast(t.already_running ? `机器 ${session} 正在开启中` : `正在开启 ${gpu} 机器「${session}」...`);
         openActivityForTask(t.id);
-      } catch (e) { showToast(e.message, 'err'); }
+      } catch (e) { showToast(summarizeError(e.message), 'err'); }
+      finally { state.pendingSessionNames.delete(session); }
     }
 
     document.getElementById('btnConfirmStartMachine').addEventListener('click', async () => {
@@ -1980,14 +2186,17 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       const session = document.getElementById('smSession').value.trim() || suggestUniqueSessionName(gpu);
       const mount_drive = document.getElementById('smMountDrive').checked;
       document.getElementById('startMachineDialog').close();
+      state.pendingSessionNames.add(session);
       try {
         const t = await api('/api/v1/machines/up', {
           method: 'POST',
           body: JSON.stringify({ session, gpu, mount_drive }),
         });
+        registerSubmittedTask(t);
         showToast(t.already_running ? `机器 ${session} 正在开启中` : `正在开启 ${gpu} 机器「${session}」...`);
         openActivityForTask(t.id);
-      } catch (e) { showToast(e.message, 'err'); }
+      } catch (e) { showToast(summarizeError(e.message), 'err'); }
+      finally { state.pendingSessionNames.delete(session); }
     });
 
     // ── Machine Actions (Connect / Logs / Safe Stop) ──
@@ -2027,11 +2236,14 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       state.pendingStopSession = sessionObj.name;
       state.pendingStopEndpoint = sessionObj.endpoint || '';
       const hw = (sessionObj.hardware || 'CPU').toUpperCase();
-      const sp = gpuSpec(hw);
+      const variant = String(sessionObj.variant || '').trim().toUpperCase();
+      const unknownGpu = isUnknownVariantGpu(sessionObj);
+      const sp = unknownGpu ? null : gpuSpec(hw);
       const { isConnected } = isSessionConnected(sessionObj);
       const runningText = (isConnected && state.health?.status === 'ready') ? `，当前正在运行「${getRunningModelLabel()}」` : '';
-      const rateText = sp && sp.ccu_per_hour > 0 ? `${sp.ccu_per_hour} CCU/h` : '免费';
-      document.getElementById('stopMachineDesc').textContent = `即将关闭机器「${sessionObj.name}」（${hw} · ${rateText}${runningText}）并自动核验停止计费。`;
+      const hwLabel = unknownGpu ? `${variant || 'GPU'} 型号未知` : hw;
+      const rateText = unknownGpu ? '费率待核验' : formatRateBadgeText(hw, sp);
+      document.getElementById('stopMachineDesc').textContent = `即将关闭机器「${sessionObj.name}」（${hwLabel} · ${rateText}${runningText}）并自动核验停止计费。`;
       document.getElementById('stopMachineDialog').showModal();
       document.getElementById('btnCancelStopMachine').focus();
     }
@@ -2058,6 +2270,27 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
     });
 
     // ── Model Actions: Download / Deploy / Delete ──
+    function startDownloadWithConfirm(cacheKey, model = null) {
+      const targetModel = model || state.models.find(x => x.key === cacheKey) || { key: cacheKey, name: cacheKey };
+      const { cached } = getMatchedDriveCache(targetModel);
+      if (cached) {
+        confirmRedownload(targetModel, cacheKey, cached);
+        return;
+      }
+      triggerDownload(cacheKey);
+    }
+
+    function confirmRedownload(model, cacheKey, cached) {
+      const sizeStr = cached?.size_gb ? `${cached.size_gb}GB` : '已有';
+      openConfirmModal(
+        `重新下载「${model.name}」到网盘？`,
+        `Google Drive 里已经有 ${sizeStr} 的有效缓存，通常直接点「一键部署」即可使用。重新下载会重新拉取完整权重并更新缓存指针，确认继续吗？`,
+        '确认重新下载',
+        () => triggerDownload(cacheKey),
+        'btn btn-primary'
+      );
+    }
+
     async function triggerDownload(key) {
       const m = state.models.find(x => x.key === key);
       try {
@@ -2065,16 +2298,18 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           method: 'POST',
           body: JSON.stringify({ require_cpu: true }),
         });
-        showToast(t.already_running ? `${m?.name || key} 正在下载中` : `已启动 0 算力免费下载：${m?.name || key}`);
+        showToast(t.already_running ? `${m?.name || key} 正在下载中` : `已提交低耗 CPU 预下载：${m?.name || key}`);
         openActivityForTask(t.id);
-      } catch (e) { showToast(e.message, 'err'); }
+      } catch (e) { showToast(summarizeError(e.message), 'err'); }
     }
 
-    function openConfirmModal(title, desc, confirmLabel, onConfirm) {
+    function openConfirmModal(title, desc, confirmLabel, onConfirm, confirmBtnClass = 'btn btn-danger-solid') {
       state.pendingConfirmFn = onConfirm;
       document.getElementById('confirmActionTitle').textContent = title;
       document.getElementById('confirmActionDesc').textContent = desc;
-      document.getElementById('btnOkConfirmAction').textContent = confirmLabel || '确认';
+      const okBtn = document.getElementById('btnOkConfirmAction');
+      okBtn.textContent = confirmLabel || '确认';
+      okBtn.className = confirmBtnClass;
       document.getElementById('confirmActionDialog').showModal();
       document.getElementById('btnCancelConfirmAction').focus();
     }
@@ -2286,7 +2521,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         if (dlBlock) {
           msgs.push(
             `防烧钱拦截：网盘尚未缓存该模型（或已关闭网盘缓存），在高价 ${state.deployGpu} 上直接下载耗时耗额度。` +
-            '推荐点击下方「先 0 算力免费下载到网盘」，或勾选强制继续。'
+            '推荐点击下方「先用低耗 CPU 预下载到网盘」，或勾选强制继续。'
           );
         }
         preDlWrap.style.display = (dlBlock && state.driveAuthorized) ? 'flex' : 'none';
@@ -2327,7 +2562,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       const m = state.models.find(x => x.key === state.deployTargetKey);
       const dlKey = state.deployGuard?.base_model_key || m?.base_model_key || state.deployTargetKey;
       document.getElementById('deployDialog').close();
-      if (dlKey) triggerDownload(dlKey);
+      if (dlKey) startDownloadWithConfirm(dlKey, m);
     });
 
     ['dpSession', 'dpOffload', 'dp4bit'].forEach(id => {
@@ -2356,11 +2591,16 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         expected_endpoint: isReuse ? (state.deployExpectedEndpoint || '') : '',
       };
       document.getElementById('deployDialog').close();
+      if (body.session && !isReuse) state.pendingSessionNames.add(body.session);
       try {
         const t = await api(`/api/v1/models/${encodeURIComponent(key)}/deploy`, { method: 'POST', body: JSON.stringify(body) });
+        registerSubmittedTask(t);
         showToast(t.already_running ? '该部署任务正在运行中' : `开始部署 ${m?.name || key} 到 ${body.gpu}...`);
         openActivityForTask(t.id);
-      } catch (e) { showToast(e.message, 'err'); }
+      } catch (e) { showToast(summarizeError(e.message), 'err'); }
+      finally {
+        if (body.session && !isReuse) state.pendingSessionNames.delete(body.session);
+      }
     });
 
     // ── Add Custom Model ──
@@ -2910,7 +3150,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       const datasets = state.driveAuthorized ? (state.driveSnapshot?.datasets || []) : [];
       if (!datasets.length) {
         bar.appendChild(el('span', 'muted', state.driveAuthorized
-          ? '网盘暂未检测到训练数据集（展开下方命令可用 0 算力上传）。'
+          ? '网盘暂未检测到训练数据集（展开下方命令可用低耗 CPU 上传）。'
           : '授权 Google Drive 后会自动列出网盘里的数据集。'));
         return;
       }
@@ -3077,7 +3317,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
     }
 
     boot();
-    setInterval(() => { loadHealth(); pollTasks(); }, 3500);
+    setInterval(() => { loadHealth(); pollTasks({ periodic: true }); }, 3500);
   </script>
 </body>
 </html>

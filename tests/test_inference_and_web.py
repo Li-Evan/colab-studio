@@ -1202,3 +1202,18 @@ def test_review_regressions_cancellation_isolation_pagination_and_cli_cache(
             expected_endpoint="ep-reuse",
         )
     assert ws_crash.load_deployment_state() is None
+
+    # 5) Web API: machine_up records session/gpu metadata for booting cards, and CPU rate matches real Colab 0.08 CCU/h
+    app = create_app(
+        settings=cfg,
+        colab_client=cli_pre,  # type: ignore[arg-type]
+    )
+    with TestClient(app) as tc:
+        ov = tc.get("/api/v1/overview").json()
+        cpu_spec = next(g for g in ov["gpus"] if g["name"] == "CPU")
+        assert cpu_spec["ccu_per_hour"] == 0.08
+        up_resp = tc.post("/api/v1/machines/up", json={"session": "gpu-t4-meta", "gpu": "T4", "mount_drive": False})
+        assert up_resp.status_code == 200
+        up_task = up_resp.json()
+        assert up_task["meta"]["session"] == "gpu-t4-meta"
+        assert up_task["meta"]["gpu"] == "T4"

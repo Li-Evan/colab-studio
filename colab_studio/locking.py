@@ -8,7 +8,9 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 SECRET_PATTERNS = (
@@ -38,6 +40,44 @@ def file_lock(lock_path: Path) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def cancellable_file_lock(
+    lock_path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    poll_interval: float = 0.1,
+    on_wait: Callable[[], None] | None = None,
+    on_cancel: Callable[[], BaseException] | None = None,
+) -> Iterator[None]:
+    """Acquire an exclusive POSIX file lock while remaining responsive to cooperative cancellation."""
+    if cancel_event is None and on_wait is None:
+        with file_lock(lock_path):
+            yield
+        return
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        notified = False
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise (on_cancel() if on_cancel is not None else RuntimeError("已取消等待文件锁"))
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not notified and on_wait is not None:
+                    notified = True
+                    on_wait()
+                if cancel_event is not None:
+                    cancel_event.wait(timeout=max(0.02, poll_interval))
+                else:
+                    time.sleep(max(0.02, poll_interval))
         try:
             yield
         finally:

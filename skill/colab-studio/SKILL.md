@@ -11,7 +11,7 @@ description: "Google AI Ultra / Colab 标准化工作站操作技能。当用户
 
 | 硬件 | 显存 | 费率 (CCU/h) | 适用场景 | 铁律 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`CPU`** | 0 GB | **0.00** | 模型下载到 Google Drive、数据集上传与预处理 | **严禁开着 ≥5 CCU/h 的高价卡（A100/G4/H100）去从头下载大模型或传数据集**，必须先走 `cws model download` / `cws train dataset-upload`（默认 0 CCU CPU 机）。 |
+| **`CPU`** | 0 GB | **~0.08** | 模型下载到 Google Drive、数据集上传与预处理 | **严禁开着 ≥5 CCU/h 的高价卡（A100/G4/H100）去从头下载大模型或传数据集**，必须先走 `cws model download` / `cws train dataset-upload`（默认低耗 CPU 机，约 `0.08 CCU/h`）。 |
 | **`T4`** | 15 GB | 1.19 | 4-bit 轻量小模型（≤8B）验证 | 仅限轻量任务。 |
 | **`L4`** | 22.5 GB | 1.71 | 生图（AuraFlow/Flux/SDXL）、7B-14B 对话、轻量视频（Wan 1.3B/LTX）、7B-14B QLoRA 微调 | 日常性价比首选；严禁开 G4 跑 L4 能轻松跑的小模型。 |
 | **`A100`** | 40 GB | 8.71 | 中大型模型推理与 LoRA 训练 | 显存超过 40GB 时直接上 G4。 |
@@ -48,7 +48,7 @@ cws model add my-model \
   --runtime transformers \
   --gpu L4 --min-vram 16 --disk-gb 15 --json
 
-# 第一步：用 0 CCU 免费 CPU 预下载模型到 Google Drive（下载完自动释放 CPU 机）
+# 第一步：用低耗 CPU (~0.08 CCU/h) 预下载模型到 Google Drive（下载完自动释放 CPU 机）
 cws model download qwen2.5-7b --json
 
 # 第二步：校验选卡并部署到 GPU（自动挂 Drive -> 拷 NVMe -> 启动 runner -> 建本地隧道并核对 instance_id）
@@ -78,11 +78,11 @@ cws use video "A drone flying smoothly over snow mountains at sunrise" --json
 
 1. **先在本地 0 CCU 校验数据格式与模型支持**：
    - 仅 `supports_lora_training: true` 的模型支持微调：`llm_lora` 适用纯文本 `chat` 模型（JSONL 每行含 `messages`、`instruction`+`output` 或 `text`）；`image_lora` 当前适用 `diffusers_sdxl` 底座（图片目录配同名 `.txt` 描述）。
-2. **用 0 CCU CPU 上传数据集到 Google Drive**：
+2. **用低耗 CPU (~0.08 CCU/h) 上传数据集到 Google Drive**：
    ```bash
    cws train dataset-upload ./data/train.jsonl --name my-sft-v1 --json
    ```
-3. **确保底座模型已缓存（大体积模型先 0 CCU 预下载）并提交后台训练**：
+3. **确保底座模型已缓存（大体积模型先用低耗 CPU 预下载）并提交后台训练**：
    ```bash
    cws train start \
      --model qwen2.5-7b \

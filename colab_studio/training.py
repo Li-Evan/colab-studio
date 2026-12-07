@@ -331,7 +331,7 @@ class TrainingManager:
         keep_prep_session: bool = False,
         log: LogFn | None = None,
     ) -> dict[str, Any]:
-        """Upload a local JSONL file or image+caption folder to Google Drive using 0 CCU CPU by default."""
+        """Upload a local JSONL file or image+caption folder to Google Drive using low-cost CPU (~0.08 CCU/h) by default."""
         clean_name = validate_safe_identifier(dataset_name, "数据集名称")
         src = local_path.expanduser().resolve()
         if not src.exists():
@@ -640,7 +640,7 @@ class TrainingManager:
                 if dl_guard.level == "block":
                     raise ColabCLIError(
                         f"Google Drive 中尚未缓存匹配版本的基础模型 '{base_key}'（原因：{cache_chk.get('reason')}），"
-                        f"为防止高价训练卡 {target_gpu} 白烧下载额度，请先用 0 CCU CPU 运行 `cws model download {base_key}`，"
+                        f"为防止高价训练卡 {target_gpu} 白烧下载额度，请先用低耗 CPU（约 0.08 CCU/h）运行 `cws model download {base_key}`，"
                         "或传 `--force-gpu` 强制拉取。"
                     )
 
