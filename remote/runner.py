@@ -116,10 +116,17 @@ def _load_chat_engine(source: str, dtype: Any) -> None:
                 "请先执行 `cws model download <key>` 预下载后再部署。"
             )
         if model_file.is_dir():
-            ggufs = sorted(model_file.glob("*.gguf"))
-            if not ggufs:
-                raise RuntimeError(f"目录 {source} 中未找到 .gguf 模型文件")
-            model_file = ggufs[0]
+            if GGUF_FILE:
+                configured = (model_file / GGUF_FILE).resolve()
+                if not configured.is_relative_to(model_file.resolve()) or not configured.is_file():
+                    raise RuntimeError(f"目录 {source} 中未找到指定的 GGUF 文件：{GGUF_FILE}")
+                model_file = configured
+            else:
+                ggufs = sorted(p for p in model_file.rglob("*.gguf") if p.is_file())
+                if not ggufs:
+                    raise RuntimeError(f"目录 {source} 中未找到 .gguf 模型文件")
+                first_shards = [p for p in ggufs if "-00001-of-" in p.name.lower()]
+                model_file = first_shards[0] if first_shards else ggufs[0]
         state.engine = Llama(
             model_path=str(model_file),
             n_gpu_layers=-1,
@@ -172,6 +179,102 @@ def _load_chat_engine(source: str, dtype: Any) -> None:
     state.engine = model
 
 
+def _is_fp16_weight_name(name: str) -> bool:
+    """Recognize single and sharded Diffusers fp16 weight filenames."""
+    import re
+
+    return bool(
+        re.search(
+            r"(?:\.fp16(?:-\d+-of-\d+)?|-\d+-of-\d+\.fp16)\.(?:safetensors|bin)$",
+            name,
+        )
+    )
+
+
+def _component_weight_files(subdir: Path) -> list[str]:
+    return [
+        p.name
+        for p in subdir.iterdir()
+        if p.is_file() and (p.name.endswith(".safetensors") or p.name.endswith(".bin"))
+    ]
+
+
+def _local_dir_fp16_status(source: str) -> tuple[bool, bool]:
+    """Inspect a local diffusers directory and return `(prefer_fp16_variant, all_have_default_weights)`.
+
+    Requests `variant="fp16"` when every weight-bearing component offers `.fp16.` weights OR when at least
+    one component ONLY has `.fp16.` weights and every remaining component has a usable `.fp16.` or default file
+    (Diffusers falls back per-component to default weights when a component lacks the requested variant).
+    """
+    src = Path(source)
+    if not src.is_dir():
+        return False, False
+
+    component_dirs: list[Path] = []
+    index_file = src / "model_index.json"
+    if index_file.is_file():
+        try:
+            import json
+
+            index_data = json.loads(index_file.read_text(encoding="utf-8"))
+            if isinstance(index_data, dict):
+                for key, val in index_data.items():
+                    if (
+                        key.startswith("_")
+                        or not isinstance(val, list)
+                        or len(val) != 2
+                        or not isinstance(val[0], str)
+                        or not isinstance(val[1], str)
+                    ):
+                        continue
+                    cand = src / key
+                    if cand.is_dir():
+                        component_dirs.append(cand)
+        except (OSError, ValueError):
+            component_dirs = []
+    if not component_dirs:
+        component_dirs = [p for p in src.iterdir() if p.is_dir() and not p.name.startswith(".")]
+
+    comp_flags: list[tuple[bool, bool]] = []
+    for sub in component_dirs:
+        weight_files = _component_weight_files(sub)
+        if not weight_files:
+            continue
+        has_fp16 = any(_is_fp16_weight_name(name) for name in weight_files)
+        has_default = any(not _is_fp16_weight_name(name) for name in weight_files)
+        comp_flags.append((has_fp16, has_default))
+
+    if not comp_flags:
+        return False, False
+    all_have_fp16 = all(fp16 for fp16, _ in comp_flags)
+    all_have_default = all(default for _, default in comp_flags)
+    any_requires_fp16 = any(fp16 and not default for fp16, default in comp_flags)
+    all_loadable_with_fp16 = all(fp16 or default for fp16, default in comp_flags)
+    prefer_fp16 = all_have_fp16 or (any_requires_fp16 and all_loadable_with_fp16)
+    return prefer_fp16, all_have_default
+
+
+def _load_pipeline_prefer_fp16(pipeline_cls: Any, source: str, dtype: Any, kwargs: dict[str, Any]) -> Any:
+    """Load half-precision pipelines using `variant="fp16"` when supported by the local dir or remote repo."""
+    import torch
+
+    if dtype in (torch.float16, torch.bfloat16) and "variant" not in kwargs:
+        if Path(source).is_dir():
+            supports_fp16, has_default = _local_dir_fp16_status(source)
+            if supports_fp16:
+                try:
+                    return pipeline_cls.from_pretrained(source, variant="fp16", **kwargs)
+                except (OSError, ValueError):
+                    if not has_default:
+                        raise
+            return pipeline_cls.from_pretrained(source, **kwargs)
+        try:
+            return pipeline_cls.from_pretrained(source, variant="fp16", **kwargs)
+        except (OSError, ValueError):
+            return pipeline_cls.from_pretrained(source, **kwargs)
+    return pipeline_cls.from_pretrained(source, **kwargs)
+
+
 def _load_image_engine(source: str, dtype: Any) -> None:
     import diffusers
     import torch
@@ -204,7 +307,7 @@ def _load_image_engine(source: str, dtype: Any) -> None:
         if dtype == torch.float16:
             try:
                 pipe = diffusers.AuraFlowPipeline.from_pretrained(source, variant="fp16", **pipe_kwargs)
-            except Exception:  # noqa: BLE001
+            except (OSError, ValueError):
                 pipe = diffusers.AuraFlowPipeline.from_pretrained(source, **pipe_kwargs)
         else:
             pipe = diffusers.AuraFlowPipeline.from_pretrained(source, **pipe_kwargs)
@@ -213,9 +316,9 @@ def _load_image_engine(source: str, dtype: Any) -> None:
     elif RUNTIME == "diffusers_flux":
         pipe = diffusers.FluxPipeline.from_pretrained(source, **kwargs)
     elif RUNTIME == "diffusers_sdxl":
-        pipe = diffusers.StableDiffusionXLPipeline.from_pretrained(source, **kwargs)
+        pipe = _load_pipeline_prefer_fp16(diffusers.StableDiffusionXLPipeline, source, dtype, kwargs)
     else:
-        pipe = diffusers.AutoPipelineForText2Image.from_pretrained(source, **kwargs)
+        pipe = _load_pipeline_prefer_fp16(diffusers.AutoPipelineForText2Image, source, dtype, kwargs)
 
     if LORA_PATH:
         state.load_stage = "loading_lora_weights"

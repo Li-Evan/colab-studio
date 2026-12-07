@@ -11,15 +11,23 @@ models:
     runtime: diffusers_auraflow
     recommended_gpu: L4
     min_vram_gb: 16.0
-    disk_gb: 14.0
+    disk_gb: 40.2
     supports_vision: false
     supports_lora_training: false
+    download_allow_patterns:
+      - model_index.json
+      - scheduler/*
+      - tokenizer/*
+      - transformer/*
+      - text_encoder/*
+      - vae/*
+      - gguf/base-v7-Q8_0.gguf
     default_params:
       width: 1024
       height: 1024
       steps: 30
       guidance_scale: 4.0
-    notes: 高质量插画与二次元生图主力，T4 自动启用省显存量化版，L4 单张约 8-12 秒。
+    notes: 高质量插画与二次元生图主力；T4 自动启用 Q8_0 量化版（约 10GB 显存），L4 按半精度加载全量权重（约 16GB 显存，单张 8-12 秒）。
 
   - key: flux-schnell
     name: FLUX.1-schnell
@@ -28,11 +36,20 @@ models:
     runtime: diffusers_flux
     recommended_gpu: L4
     min_vram_gb: 20.0
-    disk_gb: 24.0
+    disk_gb: 31.4
     supports_vision: false
     supports_lora_training: false
     cpu_offload_gpus:
       - L4
+    download_allow_patterns:
+      - model_index.json
+      - scheduler/*
+      - text_encoder/*
+      - text_encoder_2/*
+      - tokenizer/*
+      - tokenizer_2/*
+      - transformer/*
+      - vae/*
     default_params:
       width: 1024
       height: 1024
@@ -47,15 +64,32 @@ models:
     runtime: diffusers_sdxl
     recommended_gpu: L4
     min_vram_gb: 12.0
-    disk_gb: 13.0
+    disk_gb: 6.5
     supports_vision: false
     supports_lora_training: true
+    download_allow_patterns:
+      - model_index.json
+      - scheduler/*
+      - tokenizer/*
+      - tokenizer_2/*
+      - unet/config.json
+      - unet/*.fp16*.safetensors
+      - unet/*.fp16*.json
+      - text_encoder/config.json
+      - text_encoder/*.fp16*.safetensors
+      - text_encoder/*.fp16*.json
+      - text_encoder_2/config.json
+      - text_encoder_2/*.fp16*.safetensors
+      - text_encoder_2/*.fp16*.json
+      - vae/config.json
+      - vae/*.fp16*.safetensors
+      - vae/*.fp16*.json
     default_params:
       width: 1024
       height: 1024
       steps: 28
       guidance_scale: 7.0
-    notes: 经典 SDXL 生图底座，支持训练并挂载自定义画风 LoRA。
+    notes: 经典 SDXL 生图底座（已精简仅拉取 FP16 半精度权重，约 6.5GB），支持训练并挂载自定义画风 LoRA。
 
   - key: qwen2.5-7b
     name: Qwen2.5-7B-Instruct
@@ -64,7 +98,7 @@ models:
     runtime: transformers
     recommended_gpu: L4
     min_vram_gb: 16.0
-    disk_gb: 15.0
+    disk_gb: 14.2
     supports_vision: false
     supports_lora_training: true
     default_params:
@@ -80,7 +114,7 @@ models:
     runtime: transformers
     recommended_gpu: L4
     min_vram_gb: 18.0
-    disk_gb: 16.5
+    disk_gb: 15.5
     supports_vision: true
     supports_lora_training: false
     default_params:
@@ -96,14 +130,14 @@ models:
     runtime: vllm
     recommended_gpu: G4
     min_vram_gb: 68.0
-    disk_gb: 65.0
+    disk_gb: 61.1
     supports_vision: false
     supports_lora_training: true
     default_params:
       max_tokens: 2048
       temperature: 0.7
       top_p: 0.9
-    notes: 32B 满血中文/代码强推理，推荐 G4 (96GB)；建议先用免费下载存到网盘再部署。
+    notes: 32B 满血中文/代码强推理，推荐 G4 (96GB)；建议先用低耗 CPU 预下载存到网盘再部署。
 
   - key: wan2.1-t2v-1.3b
     name: Wan2.1 T2V 1.3B
@@ -112,11 +146,18 @@ models:
     runtime: diffusers_wan
     recommended_gpu: L4
     min_vram_gb: 18.0
-    disk_gb: 12.0
+    disk_gb: 27.0
     supports_vision: false
     supports_lora_training: false
     cpu_offload_gpus:
       - L4
+    download_allow_patterns:
+      - model_index.json
+      - scheduler/*
+      - text_encoder/*
+      - tokenizer/*
+      - transformer/*
+      - vae/*
     default_params:
       width: 832
       height: 480
@@ -133,9 +174,16 @@ models:
     runtime: diffusers_ltx
     recommended_gpu: L4
     min_vram_gb: 18.0
-    disk_gb: 15.0
+    disk_gb: 26.5
     supports_vision: false
     supports_lora_training: false
+    download_allow_patterns:
+      - model_index.json
+      - scheduler/*
+      - text_encoder/*
+      - tokenizer/*
+      - transformer/*
+      - vae/*
     default_params:
       width: 768
       height: 512
@@ -143,7 +191,7 @@ models:
       fps: 24
       steps: 30
       guidance_scale: 3.0
-    notes: 高速文生视频模型，适合 L4 / A100 / G4。
+    notes: 高速文生视频模型（已过滤 210GB 冗余单文件，仅拉取 Diffusers 权重约 26.5GB），适合 L4 / A100 / G4。
 
   - key: wan2.1-t2v-14b
     name: Wan2.1 T2V 14B
@@ -152,9 +200,16 @@ models:
     runtime: diffusers_wan
     recommended_gpu: G4
     min_vram_gb: 48.0
-    disk_gb: 35.0
+    disk_gb: 74.9
     supports_vision: false
     supports_lora_training: false
+    download_allow_patterns:
+      - model_index.json
+      - scheduler/*
+      - text_encoder/*
+      - tokenizer/*
+      - transformer/*
+      - vae/*
     default_params:
       width: 832
       height: 480

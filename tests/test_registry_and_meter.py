@@ -7,10 +7,13 @@ import pytest
 from colab_studio.config import REPO_ROOT
 from colab_studio.meter import BillingMeter
 from colab_studio.registry import (
+    DEFAULT_DOWNLOAD_IGNORE_PATTERNS,
     ModelRegistry,
     ModelSpec,
     evaluate_deploy_gpu,
     evaluate_download_gpu,
+    filter_repo_paths,
+    resolve_download_patterns,
 )
 
 
@@ -219,3 +222,186 @@ def test_billing_meter_multi_session_and_unknown_rate_reporting(tmp_path: Path) 
     )
     assert "0.00 CCU/h (已核验停止计费)" in verified_zero["report_text"]
     assert verified_zero["balance_delta_ccu"] == pytest.approx(10.0, abs=0.002)
+
+
+def test_download_pattern_validation_and_preset_filtering() -> None:
+    reg = ModelRegistry(REPO_ROOT / "models.yaml")
+
+    # Reject unsafe glob patterns
+    for bad_pat in ("-flag", "/etc/passwd", "../secret/*", "a; rm -rf /", ""):
+        with pytest.raises(ValueError, match="不安全的下载过滤规则"):
+            ModelSpec(
+                key="bad-pat",
+                name="Bad Pat",
+                capability="image",
+                repo_id="org/model",
+                runtime="diffusers_sdxl",
+                download_allow_patterns=[bad_pat],
+            )
+
+    # SDXL keeps ONLY FP16 weights + configs/tokenizers, dropping ONNX/OpenVINO/Flax/FP32/single-file/vae_1_0/.cache
+    sdxl_allow, sdxl_ignore = resolve_download_patterns(reg.get("sdxl-base"))
+    sdxl_repo_files = [
+        "model_index.json",
+        "scheduler/scheduler_config.json",
+        "tokenizer/vocab.json",
+        "tokenizer_2/vocab.json",
+        "unet/config.json",
+        "unet/diffusion_pytorch_model.fp16.safetensors",
+        "unet/diffusion_pytorch_model.safetensors",
+        "unet/diffusion_flax_model.msgpack",
+        "unet/openvino_model.bin",
+        "unet/model.onnx_data",
+        "text_encoder/config.json",
+        "text_encoder/model.fp16.safetensors",
+        "text_encoder/model.safetensors",
+        "text_encoder_2/config.json",
+        "text_encoder_2/model.fp16.safetensors",
+        "text_encoder_2/model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.fp16.safetensors",
+        "vae/diffusion_pytorch_model.safetensors",
+        "vae_1_0/diffusion_pytorch_model.fp16.safetensors",
+        "sd_xl_base_1.0.safetensors",
+        "sd_xl_base_1.0_0.9vae.safetensors",
+        ".cache/huggingface/download/unet/model.metadata",
+    ]
+    kept_sdxl = filter_repo_paths(sdxl_repo_files, allow_patterns=sdxl_allow, ignore_patterns=sdxl_ignore)
+    assert set(kept_sdxl) == {
+        "model_index.json",
+        "scheduler/scheduler_config.json",
+        "tokenizer/vocab.json",
+        "tokenizer_2/vocab.json",
+        "unet/config.json",
+        "unet/diffusion_pytorch_model.fp16.safetensors",
+        "text_encoder/config.json",
+        "text_encoder/model.fp16.safetensors",
+        "text_encoder_2/config.json",
+        "text_encoder_2/model.fp16.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.fp16.safetensors",
+    }
+
+    # Pony V7 keeps Diffusers pipeline + Q8_0 GGUF for T4, drops 12.8GB single-file & unused Q4_0 GGUF & workflows
+    pony_allow, pony_ignore = resolve_download_patterns(reg.get("pony-v7"))
+    pony_repo_files = [
+        "model_index.json",
+        "scheduler/scheduler_config.json",
+        "tokenizer/tokenizer.json",
+        "transformer/config.json",
+        "transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors",
+        "text_encoder/model.fp16.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+        "vae/diffusion_pytorch_model.fp16.safetensors",
+        "gguf/base-v7-Q8_0.gguf",
+        "gguf/base-v7-Q4_0.gguf",
+        "safetensor/pony-v7-base.safetensors",
+        "workflows/pony-v7-simple.png",
+        ".cache/huggingface/download/foo.metadata",
+    ]
+    kept_pony = filter_repo_paths(pony_repo_files, allow_patterns=pony_allow, ignore_patterns=pony_ignore)
+    assert "gguf/base-v7-Q8_0.gguf" in kept_pony
+    assert "transformer/diffusion_pytorch_model-00001-of-00003.safetensors" in kept_pony
+    assert "safetensor/pony-v7-base.safetensors" not in kept_pony
+    assert "gguf/base-v7-Q4_0.gguf" not in kept_pony
+    assert "workflows/pony-v7-simple.png" not in kept_pony
+    assert ".cache/huggingface/download/foo.metadata" not in kept_pony
+
+    # LTX-Video drops 210GB of root single-file safetensors & media gifs while keeping Diffusers weights
+    ltx_allow, ltx_ignore = resolve_download_patterns(reg.get("ltx-video"))
+    kept_ltx = filter_repo_paths(
+        [
+            "model_index.json",
+            "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+            "text_encoder/model-00001-of-00004.safetensors",
+            "vae/diffusion_pytorch_model.safetensors",
+            "ltxv-13b-0.9.8-dev.safetensors",
+            "media/trailer.gif",
+        ],
+        allow_patterns=ltx_allow,
+        ignore_patterns=ltx_ignore,
+    )
+    assert "ltxv-13b-0.9.8-dev.safetensors" not in kept_ltx
+    assert "media/trailer.gif" not in kept_ltx
+    assert "transformer/diffusion_pytorch_model-00001-of-00002.safetensors" in kept_ltx
+
+    # Custom llama_cpp model restricts download to its configured gguf_file
+    llama_spec = ModelSpec(
+        key="my-gguf",
+        name="My GGUF",
+        capability="chat",
+        repo_id="org/my-gguf-repo",
+        runtime="llama_cpp",
+        gguf_file="model-Q4_K_M.gguf",
+    )
+    llama_allow, llama_ignore = resolve_download_patterns(llama_spec)
+    assert llama_allow == ["model-Q4_K_M.gguf"]
+    assert set(DEFAULT_DOWNLOAD_IGNORE_PATTERNS) <= set(llama_ignore)
+
+    # Split GGUF preserves all sibling shards while excluding unrelated quants
+    split_gguf = ModelSpec(
+        key="split-gguf",
+        name="Split GGUF",
+        capability="chat",
+        repo_id="org/split-gguf",
+        runtime="llama_cpp",
+        gguf_file="q4/model-00001-of-00002.gguf",
+    )
+    split_allow, split_ignore = resolve_download_patterns(split_gguf)
+    assert split_allow == ["q4/model-*-of-00002.gguf"]
+    kept_split = filter_repo_paths(
+        [
+            "q4/model-00001-of-00002.gguf",
+            "q4/model-00002-of-00002.gguf",
+            "q8/model-Q8_0.gguf",
+        ],
+        allow_patterns=split_allow,
+        ignore_patterns=split_ignore,
+    )
+    assert kept_split == ["q4/model-00001-of-00002.gguf", "q4/model-00002-of-00002.gguf"]
+
+    # Trailing-slash and leading `./` directory globs normalize identically for download & prune
+    norm_spec = ModelSpec(
+        key="norm-test",
+        name="Norm Test",
+        capability="image",
+        repo_id="org/norm-test",
+        runtime="diffusers_auto",
+        download_allow_patterns=["./model_index.json", "./unet/"],
+        download_ignore_patterns=["./extra/"],
+    )
+    norm_allow, norm_ignore = resolve_download_patterns(norm_spec)
+    assert norm_allow == ["model_index.json", "unet/*"]
+    assert "extra/*" in norm_ignore
+    assert filter_repo_paths(
+        ["model_index.json", "unet/config.json", "unet/w.safetensors", "extra/x.bin"],
+        allow_patterns=norm_allow,
+        ignore_patterns=norm_ignore,
+    ) == ["model_index.json", "unet/config.json", "unet/w.safetensors"]
+
+    # SDXL preset retains BOTH Diffusers sharded FP16 index naming forms (`*.fp16.safetensors.index.json` & `*.safetensors.index.fp16.json`)
+    kept_sharded_sdxl = filter_repo_paths(
+        [
+            "model_index.json",
+            "unet/config.json",
+            "unet/diffusion_pytorch_model.fp16-00001-of-00002.safetensors",
+            "unet/diffusion_pytorch_model.fp16-00002-of-00002.safetensors",
+            "unet/diffusion_pytorch_model.fp16.safetensors.index.json",
+            "unet/diffusion_pytorch_model.safetensors.index.fp16.json",
+            "unet/diffusion_pytorch_model-00001-of-00002.safetensors",
+            "unet/diffusion_pytorch_model.safetensors.index.json",
+        ],
+        allow_patterns=sdxl_allow,
+        ignore_patterns=sdxl_ignore,
+    )
+    assert set(kept_sharded_sdxl) == {
+        "model_index.json",
+        "unet/config.json",
+        "unet/diffusion_pytorch_model.fp16-00001-of-00002.safetensors",
+        "unet/diffusion_pytorch_model.fp16-00002-of-00002.safetensors",
+        "unet/diffusion_pytorch_model.fp16.safetensors.index.json",
+        "unet/diffusion_pytorch_model.safetensors.index.fp16.json",
+    }

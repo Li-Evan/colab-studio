@@ -276,6 +276,86 @@ def export_sdxl_unet_lora(pipe: Any, target_dir: Path) -> None:
     pipe.save_lora_weights(save_directory=str(target_dir), unet_lora_layers=unet_lora_layers)
 
 
+def _is_fp16_weight_name(name: str) -> bool:
+    """Recognize single and sharded Diffusers fp16 weight filenames."""
+    import re
+
+    return bool(
+        re.search(
+            r"(?:\.fp16(?:-\d+-of-\d+)?|-\d+-of-\d+\.fp16)\.(?:safetensors|bin)$",
+            name,
+        )
+    )
+
+
+def _local_dir_fp16_status(source: str) -> tuple[bool, bool]:
+    """Inspect a local diffusers directory and return `(prefer_fp16_variant, all_have_default_weights)`."""
+    src = Path(source)
+    if not src.is_dir():
+        return False, False
+
+    component_dirs: list[Path] = []
+    index_file = src / "model_index.json"
+    if index_file.is_file():
+        try:
+            index_data = json.loads(index_file.read_text(encoding="utf-8"))
+            if isinstance(index_data, dict):
+                for key, val in index_data.items():
+                    if (
+                        key.startswith("_")
+                        or not isinstance(val, list)
+                        or len(val) != 2
+                        or not isinstance(val[0], str)
+                        or not isinstance(val[1], str)
+                    ):
+                        continue
+                    cand = src / key
+                    if cand.is_dir():
+                        component_dirs.append(cand)
+        except (OSError, ValueError):
+            component_dirs = []
+    if not component_dirs:
+        component_dirs = [p for p in src.iterdir() if p.is_dir() and not p.name.startswith(".")]
+
+    comp_flags: list[tuple[bool, bool]] = []
+    for sub in component_dirs:
+        weight_files = [
+            p.name
+            for p in sub.iterdir()
+            if p.is_file() and (p.name.endswith(".safetensors") or p.name.endswith(".bin"))
+        ]
+        if not weight_files:
+            continue
+        has_fp16 = any(_is_fp16_weight_name(name) for name in weight_files)
+        has_default = any(not _is_fp16_weight_name(name) for name in weight_files)
+        comp_flags.append((has_fp16, has_default))
+
+    if not comp_flags:
+        return False, False
+    all_have_fp16 = all(fp16 for fp16, _ in comp_flags)
+    all_have_default = all(default for _, default in comp_flags)
+    any_requires_fp16 = any(fp16 and not default for fp16, default in comp_flags)
+    all_loadable_with_fp16 = all(fp16 or default for fp16, default in comp_flags)
+    prefer_fp16 = all_have_fp16 or (any_requires_fp16 and all_loadable_with_fp16)
+    return prefer_fp16, all_have_default
+
+
+def _load_sdxl_for_training(pipeline_cls: Any, source: str, dtype: Any, rev_kwargs: dict[str, Any]) -> Any:
+    if Path(source).is_dir():
+        supports_fp16, has_default = _local_dir_fp16_status(source)
+        if supports_fp16:
+            try:
+                return pipeline_cls.from_pretrained(source, torch_dtype=dtype, variant="fp16", **rev_kwargs)
+            except (OSError, ValueError):
+                if not has_default:
+                    raise
+        return pipeline_cls.from_pretrained(source, torch_dtype=dtype, **rev_kwargs)
+    try:
+        return pipeline_cls.from_pretrained(source, torch_dtype=dtype, variant="fp16", **rev_kwargs)
+    except (OSError, ValueError):
+        return pipeline_cls.from_pretrained(source, torch_dtype=dtype, **rev_kwargs)
+
+
 def run_image_lora(cfg: dict[str, Any], status: dict[str, Any], status_file: Path) -> Path:
     """Diffusers SDXL UNet LoRA trainer with batching, grad accumulation, periodic checkpoints & proper PEFT export."""
     import torch
@@ -319,7 +399,7 @@ def run_image_lora(cfg: dict[str, Any], status: dict[str, Any], status_file: Pat
     status["stage"] = "loading_model"
     write_status(status_file, status)
 
-    pipe = StableDiffusionXLPipeline.from_pretrained(source, torch_dtype=dtype, **rev_kwargs)
+    pipe = _load_sdxl_for_training(StableDiffusionXLPipeline, source, dtype, rev_kwargs)
     pipe.vae.requires_grad_(False)
     pipe.text_encoder.requires_grad_(False)
     pipe.text_encoder_2.requires_grad_(False)

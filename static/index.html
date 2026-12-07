@@ -1806,7 +1806,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           gpuTop.appendChild(el('span', 'badge ok', 'T4 可跑'));
         }
         tdGpu.appendChild(gpuTop);
-        const specDiv = el('div', 'muted', `显存 ≥${m.min_vram_gb}GB · 约 ${m.disk_gb}GB`);
+        const specDiv = el('div', 'muted', `显存 ≥${m.min_vram_gb}GB · 网盘约 ${m.disk_gb}GB`);
         specDiv.style.marginTop = '4px';
         tdGpu.appendChild(specDiv);
 

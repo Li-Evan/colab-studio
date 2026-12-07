@@ -17,7 +17,12 @@ import httpx
 
 from colab_studio.colab_cli import ColabClient, ColabCLIError, TaskCancelledError, is_effective_cpu_session
 from colab_studio.config import GPU_CATALOG, Settings, normalize_gpu, validate_safe_identifier
-from colab_studio.drive_cache import DriveCacheStore, match_cached_model_entry, scan_drive_via_api
+from colab_studio.drive_cache import (
+    DriveCacheStore,
+    match_cached_model_entry,
+    prune_drive_model_via_api,
+    scan_drive_via_api,
+)
 from colab_studio.locking import atomic_write_text, cancellable_file_lock, file_lock, redact_secrets
 from colab_studio.meter import BillingMeter
 from colab_studio.registry import (
@@ -25,6 +30,7 @@ from colab_studio.registry import (
     ModelSpec,
     evaluate_deploy_gpu,
     evaluate_download_gpu,
+    resolve_download_patterns,
     validate_pip_package_spec,
 )
 from colab_studio.tunnel import KeepaliveManager, TunnelManager
@@ -1545,7 +1551,13 @@ class WorkstationManager:
                 remote_token_file = self.upload_hf_token_file(target_session)
 
                 self._check_cancelled(cancel_event, "已取消下载任务")
+                allow_patterns, ignore_patterns = resolve_download_patterns(model)
                 self._emit(log, f"[3/4] 开始从 HuggingFace 下载 {model.repo_id} -> {drive_dest}（预计 {model.disk_gb}GB）...")
+                if allow_patterns or ignore_patterns:
+                    self._emit(
+                        log,
+                        f"    已启用精简权重过滤（白名单 {len(allow_patterns)} 条，排除 {len(ignore_patterns)} 条，自动跳过 ONNX/Flax/OpenVINO 等无用副本）",
+                    )
                 dl_ssh_kwargs: dict[str, Any] = {"timeout": 3600}
                 if cancel_event is not None and _accepts_kwarg(self.client.ssh_run, "cancel_event"):
                     dl_ssh_kwargs["cancel_event"] = cancel_event
@@ -1557,21 +1569,35 @@ class WorkstationManager:
                     dl_ssh_kwargs["on_heartbeat"] = lambda elapsed: self._emit(
                         log, f"    仍在下载/校验 {model.repo_id}（已耗时 {int(elapsed)}s）..."
                     )
-                proc = self.client.ssh_run(
-                    target_session,
-                    'python3 "$1" download --repo-id "$2" --model-key "$3" --dest "$4" '
-                    '--allowed-dst-root "$5" --hf-token-file "$6" --revision "$7"',
-                    args=(
-                        remote_script,
-                        model.repo_id,
-                        cache_key,
-                        drive_dest,
-                        self.settings.drive_models_dir,
-                        remote_token_file,
-                        effective_revision,
+                model_cache_lock = self.settings.state_dir / "locks" / f"model_cache_{cache_key}.lock"
+                with cancellable_file_lock(
+                    model_cache_lock,
+                    cancel_event=cancel_event,
+                    on_wait=lambda: self._emit(
+                        log,
+                        f"⏳ 模型 '{cache_key}' 的 Google Drive 缓存正在被其他任务写入或精简，等待释放锁...",
                     ),
-                    **dl_ssh_kwargs,
-                )
+                    on_cancel=lambda: TaskCancelledError("已取消下载任务"),
+                ):
+                    proc = self.client.ssh_run(
+                        target_session,
+                        'python3 "$1" download --repo-id "$2" --model-key "$3" --dest "$4" '
+                        '--allowed-dst-root "$5" --hf-token-file "$6" --revision "$7" '
+                        '--allow-patterns-json "$8" --ignore-patterns-json "$9" --runtime "${10}"',
+                        args=(
+                            remote_script,
+                            model.repo_id,
+                            cache_key,
+                            drive_dest,
+                            self.settings.drive_models_dir,
+                            remote_token_file,
+                            effective_revision,
+                            json.dumps(allow_patterns),
+                            json.dumps(ignore_patterns),
+                            model.runtime,
+                        ),
+                        **dl_ssh_kwargs,
+                    )
                 res = extract_cws_json(proc.stdout or "", proc.stderr or "")
                 if not res.get("ok"):
                     raise ColabCLIError(f"模型下载失败：{res.get('error')}")
@@ -1642,6 +1668,75 @@ class WorkstationManager:
             "guardrail": guard.model_dump(),
             "manifest": res.get("manifest"),
         }
+
+    def prune_drive_model(
+        self,
+        model_key: str,
+        *,
+        dry_run: bool = False,
+        confirm_exclusive_writer: bool = False,
+        log: LogFn | None = None,
+    ) -> dict[str, Any]:
+        """Atomically replace a cached model revision in Google Drive with a pruned copy (0 CCU, no VM).
+
+        Acquires the shared per-model cache lock and verifies zero active Colab VM sessions before
+        mutating Google Drive. Because Google Drive API v3 does not enforce `If-Match` conditional writes,
+        live pruning requires explicit `confirm_exclusive_writer=True` confirming no other workspace or host
+        is concurrently writing to the same Google Drive model directory.
+        """
+        requested_model = self.registry.get(model_key)
+        cache_key = requested_model.base_model_key or requested_model.key
+        model = self.registry.get(cache_key) if requested_model.base_model_key else requested_model
+        allow_patterns, ignore_patterns = resolve_download_patterns(model)
+        required_paths: tuple[str, ...] = ("model_index.json",) if model.runtime.startswith("diffusers_") else ()
+        if model.runtime == "llama_cpp":
+            required_weight_exts: tuple[str, ...] = (".gguf",)
+        elif model.runtime in ("transformers", "vllm"):
+            required_weight_exts = (".safetensors", ".bin", ".pt", ".pth")
+        else:
+            required_weight_exts = (".safetensors", ".bin", ".gguf")
+
+        model_cache_lock = self.settings.state_dir / "locks" / f"model_cache_{cache_key}.lock"
+        with file_lock(model_cache_lock):
+            if not dry_run:
+                active_sessions = self.client.sessions()
+                if active_sessions:
+                    names = ", ".join(s.name or s.endpoint for s in active_sessions[:4])
+                    raise ColabCLIError(
+                        f"检测到当前存在活跃 Colab 实例（{names}），为防止与正在进行的下载或 NVMe 同步冲突，"
+                        "请先停止所有运行中的 Colab 机器后再精简网盘缓存。"
+                    )
+
+            token_and_acct_fn = getattr(self.client, "drive_token_and_account", None)
+            if callable(token_and_acct_fn):
+                token, _acct_fp = token_and_acct_fn()
+            else:
+                token = self.client.drive_access_token()
+
+            try:
+                result = prune_drive_model_via_api(
+                    token,
+                    self.settings.drive_root_name,
+                    cache_key,
+                    allow_patterns=allow_patterns,
+                    ignore_patterns=ignore_patterns,
+                    expected_repo=model.repo_id,
+                    runtime=model.runtime,
+                    required_paths=required_paths,
+                    required_weight_exts=required_weight_exts,
+                    exclusive_writer=bool(confirm_exclusive_writer and not dry_run),
+                    delete_old_revision=bool(confirm_exclusive_writer and not dry_run),
+                    dry_run=dry_run,
+                )
+            except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
+                raise ColabCLIError(f"精简 Google Drive 模型缓存 '{cache_key}' 失败：{exc}") from exc
+
+        if not dry_run and result.get("changed"):
+            try:
+                self.refresh_drive_cache_direct(log=log)
+            except ColabCLIError:
+                pass
+        return result
 
     def deploy_model(
         self,
@@ -1774,65 +1869,75 @@ class WorkstationManager:
             if use_drive_cache:
                 self._check_cancelled(cancel_event, "已取消部署任务")
                 self._emit(log, "[2/6] 校验 Google Drive 缓存版本并拷贝至本地 NVMe SSD（避免 FUSE 限速）...")
-                cache_chk = self.check_remote_model_cache(
-                    target_session,
-                    remote_sync_script,
-                    drive_model_dir,
-                    expected_repo=model.repo_id,
-                    expected_revision=model.revision or "",
+                stage_cache_lock = self.settings.state_dir / "locks" / f"model_cache_{base_key}.lock"
+                with cancellable_file_lock(
+                    stage_cache_lock,
                     cancel_event=cancel_event,
-                )
-                if cache_chk.get("hit"):
-                    self._check_cancelled(cancel_event, "已取消部署任务")
-                    stage_kwargs = _ssh_cancel_kwargs(1800)
-                    stage_line_handler = _make_progress_line_handler(log)
-                    if stage_line_handler is not None and _accepts_kwarg(self.client.ssh_run, "on_line"):
-                        stage_kwargs["on_line"] = stage_line_handler
-                    if log is not None and _accepts_kwarg(self.client.ssh_run, "heartbeat_sec"):
-                        stage_kwargs["heartbeat_sec"] = 20.0
-                        stage_kwargs["on_heartbeat"] = lambda elapsed: self._emit(
-                            log, f"    仍在从 Google Drive 校验并拷贝模型到本地 NVMe（已耗时 {int(elapsed)}s）..."
-                        )
-                    stage_proc = self.client.ssh_run(
+                    on_wait=lambda: self._emit(
+                        log,
+                        f"    模型 '{base_key}' 的 Google Drive 缓存正在更新/精简，等待释放锁后继续同步...",
+                    ),
+                    on_cancel=lambda: TaskCancelledError("已取消部署任务"),
+                ):
+                    cache_chk = self.check_remote_model_cache(
                         target_session,
-                        'python3 "$1" stage --src "$2" --dst "$3" '
-                        '--allowed-src-root "$4" --allowed-dst-root "$5" '
-                        '--expected-repo "$6" --expected-revision "$7" --workers 8',
-                        args=(
-                            remote_sync_script,
-                            drive_model_dir,
-                            nvme_model_dir,
-                            self.settings.drive_models_dir,
-                            self.settings.remote_models_dir,
-                            model.repo_id,
-                            model.revision or "",
-                        ),
-                        **stage_kwargs,
+                        remote_sync_script,
+                        drive_model_dir,
+                        expected_repo=model.repo_id,
+                        expected_revision=model.revision or "",
+                        cancel_event=cancel_event,
                     )
-                    stage_info = extract_cws_json(stage_proc.stdout or "", stage_proc.stderr or "")
-                    if not stage_info.get("ok"):
-                        raise ColabCLIError(f"从 Drive 拷贝模型到本地 NVMe 失败：{stage_info.get('error')}")
-                    resolved_model_path = nvme_model_dir
-                    self._emit(
-                        log,
-                        f"    NVMe 校验拷贝完成：{stage_info.get('size_gb')}GB，耗时 {stage_info.get('elapsed_sec')}s（{stage_info.get('speed_mb_s')} MB/s）",
-                    )
-                else:
-                    if model.runtime == "llama_cpp":
-                        raise ColabCLIError(
-                            f"Drive 中未找到匹配的 GGUF 缓存（{cache_chk.get('reason')}），请先执行 `cws model download {base_key}`。"
+                    if cache_chk.get("hit"):
+                        self._check_cancelled(cancel_event, "已取消部署任务")
+                        stage_kwargs = _ssh_cancel_kwargs(1800)
+                        stage_line_handler = _make_progress_line_handler(log)
+                        if stage_line_handler is not None and _accepts_kwarg(self.client.ssh_run, "on_line"):
+                            stage_kwargs["on_line"] = stage_line_handler
+                        if log is not None and _accepts_kwarg(self.client.ssh_run, "heartbeat_sec"):
+                            stage_kwargs["heartbeat_sec"] = 20.0
+                            stage_kwargs["on_heartbeat"] = lambda elapsed: self._emit(
+                                log, f"    仍在从 Google Drive 校验并拷贝模型到本地 NVMe（已耗时 {int(elapsed)}s）..."
+                            )
+                        stage_proc = self.client.ssh_run(
+                            target_session,
+                            'python3 "$1" stage --src "$2" --dst "$3" '
+                            '--allowed-src-root "$4" --allowed-dst-root "$5" '
+                            '--expected-repo "$6" --expected-revision "$7" --workers 8',
+                            args=(
+                                remote_sync_script,
+                                drive_model_dir,
+                                nvme_model_dir,
+                                self.settings.drive_models_dir,
+                                self.settings.remote_models_dir,
+                                model.repo_id,
+                                model.revision or "",
+                            ),
+                            **stage_kwargs,
                         )
-                    dl_guard = evaluate_download_gpu(target_gpu, model.disk_gb, allow_gpu_download=force_gpu)
-                    if dl_guard.level == "block":
-                        raise ColabCLIError(
-                            f"Google Drive 中尚未缓存匹配版本的模型 '{base_key}'（原因：{cache_chk.get('reason')}），"
-                            f"为防止高价卡 {target_gpu} 白烧额度，请先执行 `cws model download {base_key}`，"
-                            "或显式传 `--force-gpu` 允许在 GPU 上直接拉取。"
+                        stage_info = extract_cws_json(stage_proc.stdout or "", stage_proc.stderr or "")
+                        if not stage_info.get("ok"):
+                            raise ColabCLIError(f"从 Drive 拷贝模型到本地 NVMe 失败：{stage_info.get('error')}")
+                        resolved_model_path = nvme_model_dir
+                        self._emit(
+                            log,
+                            f"    NVMe 校验拷贝完成：{stage_info.get('size_gb')}GB，耗时 {stage_info.get('elapsed_sec')}s（{stage_info.get('speed_mb_s')} MB/s）",
                         )
-                    self._emit(
-                        log,
-                        f"    Drive 缓存未命中（{cache_chk.get('reason')}），将由远端直接从 HuggingFace 拉取 {model.repo_id}。",
-                    )
+                    else:
+                        if model.runtime == "llama_cpp":
+                            raise ColabCLIError(
+                                f"Drive 中未找到匹配的 GGUF 缓存（{cache_chk.get('reason')}），请先执行 `cws model download {base_key}`。"
+                            )
+                        dl_guard = evaluate_download_gpu(target_gpu, model.disk_gb, allow_gpu_download=force_gpu)
+                        if dl_guard.level == "block":
+                            raise ColabCLIError(
+                                f"Google Drive 中尚未缓存匹配版本的模型 '{base_key}'（原因：{cache_chk.get('reason')}），"
+                                f"为防止高价卡 {target_gpu} 白烧额度，请先执行 `cws model download {base_key}`，"
+                                "或显式传 `--force-gpu` 允许在 GPU 上直接拉取。"
+                            )
+                        self._emit(
+                            log,
+                            f"    Drive 缓存未命中（{cache_chk.get('reason')}），将由远端直接从 HuggingFace 拉取 {model.repo_id}。",
+                        )
             else:
                 self._emit(log, "[2/6] 已跳过 Drive 缓存，远端将直接从 HuggingFace 加载权重。")
 

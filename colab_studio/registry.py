@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +36,18 @@ SAFE_PIP_SPEC_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(\[[A-Za-z0-9,._-]{1,64}\])?"
     r"((?:==|!=|>=|<=|~=|===|>|<)[A-Za-z0-9._*+-]+(?:,(?:==|!=|>=|<=|~=|===|>|<)[A-Za-z0-9._*+-]+)*)?$"
 )
+SAFE_GLOB_PATTERN_RE = re.compile(r"^[A-Za-z0-9._/*?-]{1,160}$")
+
+# Non-PyTorch framework weights that Colab Studio never loads (Flax/JAX, ONNX, OpenVINO, TF/CoreML).
+DEFAULT_DOWNLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
+    "*.msgpack",
+    "*.onnx",
+    "*.onnx_data",
+    "*openvino*",
+    "*.tflite",
+    "*.mlmodel",
+    "*.h5",
+)
 
 RUNTIME_CAPABILITY_MAP: dict[str, Capability] = {
     "transformers": "chat",
@@ -54,6 +68,20 @@ def validate_pip_package_spec(spec: str) -> str:
     if not cleaned or cleaned.startswith("-") or not SAFE_PIP_SPEC_RE.match(cleaned):
         raise ValueError(
             f"不安全的 pip 依赖声明 '{spec}'：仅允许标准包名与版本约束（如 'peft>=0.13.0'），禁止参数标志、URL 或脚本字符"
+        )
+    return cleaned
+
+
+def validate_download_pattern(pattern: str) -> str:
+    cleaned = pattern.strip()
+    if (
+        not cleaned
+        or cleaned.startswith(("-", "/"))
+        or ".." in cleaned
+        or not SAFE_GLOB_PATTERN_RE.match(cleaned)
+    ):
+        raise ValueError(
+            f"不安全的下载过滤规则 '{pattern}'：仅允许相对路径 glob（字母/数字/._/*?-），禁止前导斜杠、'-' 或 '..'"
         )
     return cleaned
 
@@ -91,6 +119,8 @@ class ModelSpec(BaseModel):
     lora_path: str | None = None
     base_model_key: str | None = None
     gguf_file: str | None = Field(default=None, max_length=256)
+    download_allow_patterns: list[str] = Field(default_factory=list)
+    download_ignore_patterns: list[str] = Field(default_factory=list)
     default_params: dict[str, Any] = Field(default_factory=dict)
     pip_packages: list[str] = Field(default_factory=list)
     notes: str = ""
@@ -157,6 +187,13 @@ class ModelSpec(BaseModel):
             raise ValueError("pip_packages 最多允许声明 20 个附加包")
         return [validate_pip_package_spec(pkg) for pkg in values]
 
+    @field_validator("download_allow_patterns", "download_ignore_patterns")
+    @classmethod
+    def validate_download_patterns(cls, values: list[str]) -> list[str]:
+        if len(values) > 50:
+            raise ValueError("下载过滤规则最多允许声明 50 条")
+        return [validate_download_pattern(pat) for pat in values]
+
     def model_post_init(self, context: Any, /) -> None:
         if self.runtime != "diffusers_auto":
             expected = RUNTIME_CAPABILITY_MAP.get(self.runtime)
@@ -166,6 +203,70 @@ class ModelSpec(BaseModel):
             raise ValueError(f"运行时 '{self.runtime}' 暂不支持多模态视觉输入，请使用 'transformers'")
         if self.lora_path and self.runtime == "llama_cpp":
             raise ValueError("运行时 'llama_cpp' 暂不支持挂载 LoRA adapter")
+
+
+_SPLIT_GGUF_RE = re.compile(r"^(.*)-\d{5}-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def _gguf_allow_pattern(gguf_file: str) -> str:
+    """Expand a split GGUF shard filename (e.g. `foo-00001-of-00002.gguf`) to preserve all sibling shards."""
+    match = _SPLIT_GGUF_RE.match(gguf_file)
+    if match:
+        prefix, total = match.groups()
+        return f"{prefix}-*-of-{total}.gguf"
+    return gguf_file
+
+
+def _normalize_repo_glob(pattern: str) -> str:
+    """Align glob normalization with `huggingface_hub.utils._paths.filter_repo_objects`."""
+    pat = pattern.strip()
+    while pat.startswith("./"):
+        pat = pat[2:]
+    if pat.endswith("/"):
+        pat = f"{pat}*"
+    return pat
+
+
+def resolve_download_patterns(model: ModelSpec) -> tuple[list[str], list[str]]:
+    """Return normalized `(allow_patterns, ignore_patterns)` shared by both HuggingFace download and Drive prune."""
+    allow: list[str] = []
+    for raw_pat in model.download_allow_patterns:
+        pat = _normalize_repo_glob(raw_pat)
+        if pat and pat not in allow:
+            allow.append(pat)
+    if model.gguf_file:
+        gguf_pat = _normalize_repo_glob(_gguf_allow_pattern(model.gguf_file))
+        if gguf_pat and ((not allow and model.runtime == "llama_cpp") or (allow and gguf_pat not in allow)):
+            allow.append(gguf_pat)
+
+    ignore: list[str] = []
+    for raw_pat in (*DEFAULT_DOWNLOAD_IGNORE_PATTERNS, *model.download_ignore_patterns):
+        pat = _normalize_repo_glob(raw_pat)
+        if pat and pat not in ignore:
+            ignore.append(pat)
+    return allow, ignore
+
+
+def filter_repo_paths(
+    paths: Iterable[str],
+    *,
+    allow_patterns: Sequence[str] = (),
+    ignore_patterns: Sequence[str] = (),
+) -> list[str]:
+    """Filter relative POSIX repo paths using the same glob semantics as `huggingface_hub` on Linux."""
+    norm_allow = [_normalize_repo_glob(pat) for pat in allow_patterns if pat and pat.strip()]
+    norm_ignore = [_normalize_repo_glob(pat) for pat in ignore_patterns if pat and pat.strip()]
+    kept: list[str] = []
+    for raw in paths:
+        rel = raw.lstrip("/")
+        if not rel or rel == ".cache" or rel.startswith(".cache/"):
+            continue
+        if norm_allow and not any(fnmatch.fnmatchcase(rel, pat) for pat in norm_allow):
+            continue
+        if norm_ignore and any(fnmatch.fnmatchcase(rel, pat) for pat in norm_ignore):
+            continue
+        kept.append(rel)
+    return kept
 
 
 class GpuGuardrailResult(BaseModel):

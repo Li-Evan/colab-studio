@@ -606,43 +606,45 @@ class TrainingManager:
             drive_model_dir = f"{self.settings.drive_models_dir}/{base_key}"
             nvme_model_dir = f"{self.settings.remote_models_dir}/{base_key}"
             resolved_model_path = model.repo_id
-            cache_chk = self.workstation.check_remote_model_cache(
-                target_session,
-                remote_sync,
-                drive_model_dir,
-                expected_repo=model.repo_id,
-                expected_revision=model.revision or "",
-            )
-            if cache_chk.get("hit"):
-                self._emit(log, "    命中 Drive 模型缓存，正在校验拷贝基础权重至本地 NVMe...")
-                st_proc = self.client.ssh_run(
+            train_cache_lock = self.settings.state_dir / "locks" / f"model_cache_{base_key}.lock"
+            with file_lock(train_cache_lock):
+                cache_chk = self.workstation.check_remote_model_cache(
                     target_session,
-                    'python3 "$1" stage --src "$2" --dst "$3" '
-                    '--allowed-src-root "$4" --allowed-dst-root "$5" '
-                    '--expected-repo "$6" --expected-revision "$7" --workers 8',
-                    args=(
-                        remote_sync,
-                        drive_model_dir,
-                        nvme_model_dir,
-                        self.settings.drive_models_dir,
-                        self.settings.remote_models_dir,
-                        model.repo_id,
-                        model.revision or "",
-                    ),
-                    timeout=1800,
+                    remote_sync,
+                    drive_model_dir,
+                    expected_repo=model.repo_id,
+                    expected_revision=model.revision or "",
                 )
-                st_res = extract_cws_json((st_proc.stdout or "") + "\n" + (st_proc.stderr or ""))
-                if not st_res.get("ok"):
-                    raise ColabCLIError(f"拷贝基础模型至 NVMe 失败：{st_res.get('error')}")
-                resolved_model_path = nvme_model_dir
-            else:
-                dl_guard = evaluate_download_gpu(target_gpu, model.disk_gb, allow_gpu_download=params.force_gpu)
-                if dl_guard.level == "block":
-                    raise ColabCLIError(
-                        f"Google Drive 中尚未缓存匹配版本的基础模型 '{base_key}'（原因：{cache_chk.get('reason')}），"
-                        f"为防止高价训练卡 {target_gpu} 白烧下载额度，请先用低耗 CPU（约 0.08 CCU/h）运行 `cws model download {base_key}`，"
-                        "或传 `--force-gpu` 强制拉取。"
+                if cache_chk.get("hit"):
+                    self._emit(log, "    命中 Drive 模型缓存，正在校验拷贝基础权重至本地 NVMe...")
+                    st_proc = self.client.ssh_run(
+                        target_session,
+                        'python3 "$1" stage --src "$2" --dst "$3" '
+                        '--allowed-src-root "$4" --allowed-dst-root "$5" '
+                        '--expected-repo "$6" --expected-revision "$7" --workers 8',
+                        args=(
+                            remote_sync,
+                            drive_model_dir,
+                            nvme_model_dir,
+                            self.settings.drive_models_dir,
+                            self.settings.remote_models_dir,
+                            model.repo_id,
+                            model.revision or "",
+                        ),
+                        timeout=1800,
                     )
+                    st_res = extract_cws_json((st_proc.stdout or "") + "\n" + (st_proc.stderr or ""))
+                    if not st_res.get("ok"):
+                        raise ColabCLIError(f"拷贝基础模型至 NVMe 失败：{st_res.get('error')}")
+                    resolved_model_path = nvme_model_dir
+                else:
+                    dl_guard = evaluate_download_gpu(target_gpu, model.disk_gb, allow_gpu_download=params.force_gpu)
+                    if dl_guard.level == "block":
+                        raise ColabCLIError(
+                            f"Google Drive 中尚未缓存匹配版本的基础模型 '{base_key}'（原因：{cache_chk.get('reason')}），"
+                            f"为防止高价训练卡 {target_gpu} 白烧下载额度，请先用低耗 CPU（约 0.08 CCU/h）运行 `cws model download {base_key}`，"
+                            "或传 `--force-gpu` 强制拉取。"
+                        )
 
             pkgs = TRAIN_PACKAGES[params.task_type]
             self._emit(log, f"[3/5] 安装训练依赖（{', '.join(pkgs)}）...")

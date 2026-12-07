@@ -8,6 +8,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -21,6 +22,35 @@ MANIFEST_NAME = ".cws_manifest.json"
 CURRENT_PTR_NAME = "current.json"
 JSON_START = "CWS_JSON_START"
 JSON_END = "CWS_JSON_END"
+_LOADABLE_BIN_WEIGHT_RE = re.compile(
+    r"^(?:model|pytorch_model|diffusion_pytorch_model|consolidated|weights)(?:[-.].*)?\.(?:bin|pt|pth)$",
+    re.IGNORECASE,
+)
+_SHARD_INDEX_RE = re.compile(
+    r"(?:\.(?:safetensors|bin)\.index(?:\.[^.]+)?\.json|\.[^.]+\.(?:safetensors|bin)\.index\.json)$"
+)
+_NUMBERED_SHARD_RE = re.compile(
+    r"^(?P<prefix>.+)-(?P<idx>\d+)-of-(?P<total>\d+)(?P<suffix>(?:\.[^.]+)*)\.(?P<ext>safetensors|bin|gguf)$",
+    re.IGNORECASE,
+)
+_TOKENIZER_VOCAB_FILES = (
+    "vocab.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "spiece.model",
+    "sentencepiece.bpe.model",
+)
+_DIFFUSERS_WEIGHT_COMPONENTS = (
+    "unet",
+    "transformer",
+    "vae",
+    "text_encoder",
+    "text_encoder_2",
+    "text_encoder_3",
+    "prior",
+    "decoder",
+    "image_encoder",
+)
 
 
 def emit_json(payload: dict[str, Any]) -> None:
@@ -226,6 +256,158 @@ def cmd_check_cache(args: argparse.Namespace) -> None:
     )
 
 
+def _parse_pattern_args(flag_values: list[str] | None, json_raw: str | None, label: str) -> list[str]:
+    patterns: list[str] = []
+    for item in flag_values or []:
+        cleaned = str(item).strip()
+        if cleaned and cleaned not in patterns:
+            patterns.append(cleaned)
+    raw = (json_raw or "").strip()
+    if raw:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            raise TypeError(f"{label} JSON 必须是字符串列表")
+        for item in parsed:
+            if not isinstance(item, str):
+                raise TypeError(f"{label} JSON 列表元素必须是字符串")
+            cleaned = item.strip()
+            if cleaned and cleaned not in patterns:
+                patterns.append(cleaned)
+    return patterns
+
+
+def _is_loadable_weight_rel(rel: str, runtime: str = "") -> bool:
+    base = rel.rsplit("/", 1)[-1]
+    low = base.lower()
+    rt = runtime.strip().lower()
+    if rt == "llama_cpp":
+        return low.endswith(".gguf")
+    if rt in ("transformers", "vllm"):
+        return low.endswith(".safetensors") or bool(_LOADABLE_BIN_WEIGHT_RE.match(base))
+    return low.endswith((".safetensors", ".gguf")) or bool(_LOADABLE_BIN_WEIGHT_RE.match(base))
+
+
+def _is_diffusers_component_decl(comp_name: str, comp_val: Any) -> bool:
+    return (
+        not comp_name.startswith("_")
+        and isinstance(comp_val, list)
+        and len(comp_val) == 2
+        and isinstance(comp_val[0], str)
+        and isinstance(comp_val[1], str)
+        and bool(comp_val[0].strip())
+        and bool(comp_val[1].strip())
+    )
+
+
+def _validate_downloaded_inventory(
+    rev_dir: Path,
+    inventory: dict[str, dict[str, Any]],
+    *,
+    runtime: str = "",
+) -> None:
+    """Validate that a downloaded snapshot contains actual loadable weights, complete shard sets & declared components."""
+    rels = set(inventory.keys())
+    rt = runtime.strip().lower()
+    if not any(_is_loadable_weight_rel(rel, rt) for rel in rels):
+        raise RuntimeError(
+            "下载结果不包含任何可加载模型权重文件（.safetensors/.gguf/pytorch_model*.bin），请检查下载过滤规则或仓库权限"
+        )
+    if rt.startswith("diffusers_") and "model_index.json" not in rels:
+        raise RuntimeError("下载不完整：Diffusers 模型缺少必需的 'model_index.json'，请检查下载过滤规则")
+    if rt in ("transformers", "vllm") and "config.json" not in rels:
+        raise RuntimeError("下载不完整：Transformers/vLLM 模型缺少必需的 'config.json'，请检查下载过滤规则")
+
+    # 1. Verify every downloaded shard index has a complete `weight_map`
+    indexed_shards_by_dir: dict[str, set[str]] = {}
+    for rel in sorted(rels):
+        if not _SHARD_INDEX_RE.search(rel.rsplit("/", 1)[-1]):
+            continue
+        idx_path = rev_dir / rel
+        try:
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"分片索引文件 '{rel}' 无法解析：{exc}") from exc
+        weight_map = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise RuntimeError(f"分片索引文件 '{rel}' 缺少有效 weight_map")
+        parent_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        referenced = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and v})
+        missing = [
+            (f"{parent_dir}/{shard}" if parent_dir else shard)
+            for shard in referenced
+            if (f"{parent_dir}/{shard}" if parent_dir else shard) not in rels
+        ]
+        if missing:
+            raise RuntimeError(f"下载不完整：分片索引 '{rel}' 缺少引用的分片文件 {missing[:5]}")
+        indexed_shards_by_dir.setdefault(parent_dir, set()).update(
+            f"{parent_dir}/{shard}" if parent_dir else shard for shard in referenced
+        )
+
+    # 2. Verify every numbered shard set is complete (1..N) AND (for safetensors/bin) covered by a shard index
+    shard_groups: dict[tuple[str, str, int, str, str], dict[int, str]] = {}
+    for rel in sorted(rels):
+        parent_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        base = rel.rsplit("/", 1)[-1]
+        m = _NUMBERED_SHARD_RE.match(base)
+        if not m:
+            continue
+        idx_num = int(m.group("idx"))
+        total_num = int(m.group("total"))
+        key = (parent_dir, m.group("prefix"), total_num, m.group("suffix"), m.group("ext").lower())
+        shard_groups.setdefault(key, {})[idx_num] = rel
+
+    for (parent_dir, prefix, total_num, suffix, ext), present in shard_groups.items():
+        if total_num < 1 or set(present.keys()) != set(range(1, total_num + 1)):
+            missing_nums = sorted(set(range(1, max(1, total_num) + 1)) - set(present.keys()))
+            raise RuntimeError(
+                f"下载不完整：分片权重 '{prefix}*-of-{total_num:05d}{suffix}.{ext}' 缺少分片编号 {missing_nums[:5]}"
+            )
+        if ext in ("safetensors", "bin"):
+            covered = indexed_shards_by_dir.get(parent_dir, set())
+            uncovered = sorted(set(present.values()) - covered)
+            if uncovered:
+                raise RuntimeError(
+                    f"下载不完整：分片权重 {uncovered[:3]} 缺少对应的 .index.json 索引文件，请检查下载过滤规则"
+                )
+
+    # 3. Validate Diffusers `model_index.json` declared `[library, class]` components (skipping scalar settings & nulls)
+    if "model_index.json" not in rels:
+        return
+    try:
+        model_index = json.loads((rev_dir / "model_index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"model_index.json 无法解析：{exc}") from exc
+    if not isinstance(model_index, dict):
+        raise TypeError("model_index.json 必须是 JSON 对象")
+
+    for comp_name, comp_val in model_index.items():
+        if not _is_diffusers_component_decl(comp_name, comp_val):
+            continue
+        prefix = f"{comp_name}/"
+        comp_files = [r for r in rels if r.startswith(prefix)]
+        if not comp_files:
+            raise RuntimeError(f"下载不完整：model_index.json 声明的组件 '{comp_name}' 目录为空，请检查过滤规则")
+        comp_cls = str(comp_val[1]).lower()
+        if comp_name.startswith("tokenizer") or "tokenizer" in comp_cls:
+            if not any(f"{prefix}{name}" in rels for name in _TOKENIZER_VOCAB_FILES):
+                raise RuntimeError(f"下载不完整：分词器组件 '{comp_name}' 缺少词表/模型文件（如 vocab.json / tokenizer.json）")
+            if "clip" in comp_cls and f"{prefix}tokenizer.json" not in rels:
+                for clip_req in ("vocab.json", "merges.txt"):
+                    if f"{prefix}{clip_req}" not in rels:
+                        raise RuntimeError(f"下载不完整：CLIP 分词器 '{comp_name}' 缺少必需文件 '{prefix}{clip_req}'")
+        elif comp_name.startswith("scheduler") or "scheduler" in comp_cls:
+            if f"{prefix}scheduler_config.json" not in rels:
+                raise RuntimeError(f"下载不完整：调度器组件 '{comp_name}' 缺少 '{prefix}scheduler_config.json'")
+        elif (
+            comp_name in _DIFFUSERS_WEIGHT_COMPONENTS
+            or any(tok in comp_cls for tok in ("model", "unet", "transformer", "autoencoder", "encoder"))
+        ):
+            if f"{prefix}config.json" not in rels:
+                raise RuntimeError(f"下载不完整：模型组件 '{comp_name}' 缺少必需配置文件 '{prefix}config.json'")
+            if not any(_is_loadable_weight_rel(r, rt) for r in comp_files):
+                raise RuntimeError(f"下载不完整：模型组件 '{comp_name}' 缺少可加载权重文件")
+
+
 def cmd_download(args: argparse.Namespace) -> None:
     allowed_dst = args.allowed_dst_root or None
     dest = _assert_clean_path_within_root(Path(args.dest), allowed_dst, "目标目录")
@@ -258,7 +440,8 @@ def cmd_download(args: argparse.Namespace) -> None:
     def _scan_dir_progress(root: Path) -> tuple[int, int]:
         total = 0
         count = 0
-        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d != ".cache"]
             if stop_progress.is_set():
                 break
             for fname in filenames:
@@ -295,7 +478,19 @@ def cmd_download(args: argparse.Namespace) -> None:
                     flush=True,
                 )
 
+    allow_patterns = _parse_pattern_args(
+        getattr(args, "allow_pattern", None),
+        getattr(args, "allow_patterns_json", ""),
+        "allow_patterns",
+    )
+    ignore_patterns = _parse_pattern_args(
+        getattr(args, "ignore_pattern", None),
+        getattr(args, "ignore_patterns_json", ""),
+        "ignore_patterns",
+    )
+
     progress_thread = threading.Thread(target=_progress_worker, daemon=True)
+    publishing = False
     try:
         print(f"[drive_sync] downloading {args.repo_id} -> {rev_dir}", file=sys.stderr, flush=True)
         snapshot_kwargs: dict[str, Any] = {
@@ -307,8 +502,10 @@ def cmd_download(args: argparse.Namespace) -> None:
             snapshot_kwargs["token"] = token
         if args.revision:
             snapshot_kwargs["revision"] = args.revision
-        if args.allow_pattern:
-            snapshot_kwargs["allow_patterns"] = args.allow_pattern
+        if allow_patterns:
+            snapshot_kwargs["allow_patterns"] = allow_patterns
+        if ignore_patterns:
+            snapshot_kwargs["ignore_patterns"] = ignore_patterns
 
         progress_thread.start()
         try:
@@ -317,6 +514,11 @@ def cmd_download(args: argparse.Namespace) -> None:
             stop_progress.set()
             progress_thread.join(timeout=2.0)
 
+        # Strip huggingface_hub's internal `.cache/huggingface/download/*.metadata` before inventorying so Drive stays clean.
+        hf_local_cache = rev_dir / ".cache"
+        if hf_local_cache.exists() and not hf_local_cache.is_symlink():
+            shutil.rmtree(hf_local_cache, ignore_errors=True)
+
         print(
             "[progress] 权重下载完成，正在计算文件 SHA-256 校验清单并写入 Google Drive...",
             file=sys.stderr,
@@ -324,7 +526,8 @@ def cmd_download(args: argparse.Namespace) -> None:
         )
         inventory, total_bytes = build_inventory(rev_dir, workers=args.workers)
         if not inventory or total_bytes == 0:
-            raise RuntimeError(f"下载完成但目录 {rev_dir} 为空，请检查仓库权限或 HF_TOKEN")
+            raise RuntimeError(f"下载完成但目录 {rev_dir} 为空，请检查仓库权限、过滤规则或 HF_TOKEN")
+        _validate_downloaded_inventory(rev_dir, inventory, runtime=str(getattr(args, "runtime", "") or ""))
 
         elapsed = round(time.perf_counter() - start, 2)
         manifest = {
@@ -337,10 +540,13 @@ def cmd_download(args: argparse.Namespace) -> None:
             "size_gb": round(total_bytes / (1024**3), 2),
             "downloaded_at": datetime.now(UTC).isoformat(),
             "elapsed_sec": elapsed,
+            "allow_patterns": allow_patterns,
+            "ignore_patterns": ignore_patterns,
             "files": inventory,
         }
         _atomic_write_json(rev_dir / MANIFEST_NAME, manifest)
-        # Atomic pointer publish: old revision stays intact until pointer swaps!
+        # Atomic pointer publish: once we start swapping `current.json`, NEVER delete `rev_dir` on interrupt!
+        publishing = True
         _atomic_write_json(
             dest / CURRENT_PTR_NAME,
             {
@@ -351,7 +557,8 @@ def cmd_download(args: argparse.Namespace) -> None:
             },
         )
     except BaseException:
-        shutil.rmtree(rev_dir, ignore_errors=True)
+        if not publishing:
+            shutil.rmtree(rev_dir, ignore_errors=True)
         raise
 
     emit_json(
@@ -435,6 +642,17 @@ def _copy_verified_file(
     return True, expected_size
 
 
+def _read_current_pointer_rev_id(base_dir: Path) -> str:
+    ptr_file = base_dir / CURRENT_PTR_NAME
+    if not ptr_file.is_file() or ptr_file.is_symlink():
+        return ""
+    try:
+        ptr = json.loads(ptr_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(ptr.get("revision_id", "")).strip() if isinstance(ptr, dict) else ""
+
+
 def cmd_stage(args: argparse.Namespace) -> None:
     """Copy model/dataset/adapter from Drive to NVMe into an immutable staging dir and atomically swap symlink."""
     src_base = _assert_clean_path_within_root(Path(args.src), args.allowed_src_root or None, "源目录")
@@ -448,27 +666,60 @@ def cmd_stage(args: argparse.Namespace) -> None:
     if not src_base.exists() or not src_base.is_dir():
         raise RuntimeError(f"云盘源目录不存在: {src_base}")
 
-    src_dir, manifest = resolve_active_revision_dir(src_base)
-    if (args.expected_repo or args.expected_revision) and (
-        not manifest or not isinstance(manifest.get("files"), dict) or not manifest["files"]
-    ):
-        raise RuntimeError(
-            f"Drive 缓存缺少有效的版本清单 ({MANIFEST_NAME})，无法验证预期 repo/revision，"
-            f"已拒绝同步未校验的目录：{src_dir}"
-        )
-    if args.expected_repo and manifest.get("repo_id") != args.expected_repo:
-        raise RuntimeError(
-            f"缓存 repo_id 不匹配：云盘为 {manifest.get('repo_id')!r}，预期 {args.expected_repo!r}"
-        )
-    if args.expected_revision and manifest.get("revision") != args.expected_revision:
-        raise RuntimeError(
-            f"缓存 revision 不匹配：云盘为 {manifest.get('revision')!r}，预期 {args.expected_revision!r}"
-        )
+    for stage_attempt in range(2):
+        initial_ptr_rev = _read_current_pointer_rev_id(src_base)
+        active_rev_id = initial_ptr_rev
+        try:
+            src_dir, manifest = resolve_active_revision_dir(src_base)
+            active_rev_id = str(manifest.get("revision_id") or "") or initial_ptr_rev
+            if (args.expected_repo or args.expected_revision) and (
+                not manifest or not isinstance(manifest.get("files"), dict) or not manifest["files"]
+            ):
+                raise RuntimeError(
+                    f"Drive 缓存缺少有效的版本清单 ({MANIFEST_NAME})，无法验证预期 repo/revision，"
+                    f"已拒绝同步未校验的目录：{src_dir}"
+                )
+            if args.expected_repo and manifest.get("repo_id") != args.expected_repo:
+                raise RuntimeError(
+                    f"缓存 repo_id 不匹配：云盘为 {manifest.get('repo_id')!r}，预期 {args.expected_repo!r}"
+                )
+            if args.expected_revision and manifest.get("revision") != args.expected_revision:
+                raise RuntimeError(
+                    f"缓存 revision 不匹配：云盘为 {manifest.get('revision')!r}，预期 {args.expected_revision!r}"
+                )
+
+            _stage_resolved_revision(src_dir, manifest, dst_link, dst_parent, allowed_dst, args)
+            return
+        except (FileNotFoundError, RuntimeError):
+            if stage_attempt == 0:
+                latest_ptr_rev = _read_current_pointer_rev_id(src_base)
+                if latest_ptr_rev and (latest_ptr_rev != initial_ptr_rev or latest_ptr_rev != active_rev_id):
+                    print(
+                        f"[progress] 检测到云盘缓存已切换至新版本（{latest_ptr_rev}），正在自动重新同步...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+            raise
+
+
+def _stage_resolved_revision(
+    src_dir: Path,
+    manifest: dict[str, Any],
+    dst_link: Path,
+    dst_parent: Path,
+    allowed_dst: str | None,
+    args: argparse.Namespace,
+) -> None:
 
     start = time.perf_counter()
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"云盘活跃版本目录已不存在: {src_dir}")
     print("[progress] 正在校验 Google Drive 缓存文件完整性...", file=sys.stderr, flush=True)
     live_inventory, total_bytes = build_inventory(src_dir, workers=args.workers)
     if not live_inventory:
+        if not src_dir.is_dir():
+            raise FileNotFoundError(f"云盘活跃版本目录在扫描期间已切换/删除: {src_dir}")
         raise RuntimeError(f"云盘源目录为空: {src_dir}")
 
     # Strict manifest integrity check: if manifest lists files, live Drive files MUST match 100%!
@@ -477,6 +728,8 @@ def cmd_stage(args: argparse.Namespace) -> None:
         missing = sorted(set(expected_files.keys()) - set(live_inventory.keys()))
         extra = sorted(set(live_inventory.keys()) - set(expected_files.keys()))
         if missing:
+            if not src_dir.is_dir():
+                raise FileNotFoundError(f"云盘活跃版本目录已移除：{src_dir}")
             raise RuntimeError(f"Drive 缓存不完整，缺少 manifest 记录的文件：{missing[:5]}")
         if extra:
             raise RuntimeError(f"Drive 缓存存在未记录的多余文件，请重新下载：{extra[:5]}")
@@ -780,6 +1033,10 @@ def main() -> None:
     p_dl.add_argument("--hf-token-file", default="")
     p_dl.add_argument("--workers", type=int, default=8)
     p_dl.add_argument("--allow-pattern", action="append", default=[])
+    p_dl.add_argument("--ignore-pattern", action="append", default=[])
+    p_dl.add_argument("--allow-patterns-json", default="")
+    p_dl.add_argument("--ignore-patterns-json", default="")
+    p_dl.add_argument("--runtime", default="")
     p_dl.set_defaults(func=cmd_download)
 
     p_st = sub.add_parser("stage")
