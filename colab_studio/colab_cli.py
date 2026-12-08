@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from colab_studio.config import GPU_CATALOG, Settings, ensure_loopback_no_proxy, normalize_gpu, validate_safe_identifier
 from colab_studio.locking import cancellable_file_lock, file_lock, redact_secrets
+from colab_studio.network import parse_colab_endpoint_region
 from colab_studio.registry import validate_pip_package_spec
 
 SESSION_LINE_RE = re.compile(
@@ -204,6 +205,16 @@ class SessionInfo:
     variant: str = ""
     status: str = ""
     raw_line: str = ""
+    region: str = ""
+    zone: str = ""
+    region_label: str = ""
+
+    def __post_init__(self) -> None:
+        if self.endpoint and not self.region:
+            info = parse_colab_endpoint_region(self.endpoint)
+            self.region = info["region"]
+            self.zone = info["zone"]
+            self.region_label = info["region_label"]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

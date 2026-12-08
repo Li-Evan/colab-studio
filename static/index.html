@@ -258,6 +258,20 @@
     details.subtle-details summary:hover { color: var(--text); }
     .details-body { padding-top: 10px; }
 
+    .route-strip {
+      margin-bottom: 12px; padding: 9px 12px; border-radius: 9px;
+      border: 1px solid var(--border); background: rgba(15, 19, 28, .75);
+      display: flex; flex-direction: column; gap: 6px; font-size: 12px;
+    }
+    .route-strip.warn { border-color: rgba(245, 158, 11, .45); background: rgba(245, 158, 11, .07); }
+    .route-strip-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .route-strip-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .route-explain {
+      margin: 4px 0 0 16px; color: var(--muted); font-size: 12px; line-height: 1.65;
+    }
+
     /* Docked collapsible activity bar */
     .activity-dock {
       position: fixed; left: 50%; transform: translateX(-50%); bottom: 12px;
@@ -353,6 +367,11 @@
           <div style="display:flex;gap:8px;align-items:center;">
             <button class="btn btn-ghost btn-sm" id="btnRefreshMachines" type="button">刷新状态</button>
             <button class="btn btn-primary" id="btnOpenStartMachine" type="button">+ 开启新 GPU</button>
+          </div>
+        </div>
+        <div id="networkRouteStrip" class="route-strip" aria-live="polite">
+          <div class="route-strip-top">
+            <span class="muted">正在检测 Google / Colab 出口与调度池...</span>
           </div>
         </div>
         <div id="machinesList" class="muted">正在查询活跃机器...</div>
@@ -872,6 +891,13 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       tasksReqSeq: 0,
       activePollTasksSeq: 0,
       pendingSessionNames: new Set(),
+      networkRoute: null,
+      lastSuccessNetworkRoute: null,
+      networkRouteLoading: false,
+      networkRouteStale: false,
+      networkRouteError: '',
+      networkRouteSeq: 0,
+      routeDetailsOpen: false,
     };
 
     function nowClock() {
@@ -1546,6 +1572,12 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           head.appendChild(el('span', 'badge', `${hw}${sp?.vram_gb ? ` · ${sp.vram_gb}GB` : ''}`));
           head.appendChild(el('span', `badge ${isLowCostCpu(hw, sp) ? 'ok' : 'warn'}`, formatRateBadgeText(hw, sp)));
         }
+        if (s.region_label || s.region) {
+          const regionTitle = s.zone ? `GCP 机房区域：${s.zone}` : `GCP 机房区域：${s.region}`;
+          const regBadge = el('span', 'badge', `机房 ${s.region_label || s.region}`);
+          regBadge.title = regionTitle;
+          head.appendChild(regBadge);
+        }
         if (activeLifecycleTask) {
           const elapsed = formatElapsedSeconds(activeLifecycleTask.created_at);
           const stageLabel = activeLifecycleTask.kind === 'model_deploy' ? '部署中' : '初始化中';
@@ -1560,10 +1592,16 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
             : '正在初始化云端环境与挂载 Google Drive...';
           subText = lastLog;
         } else if (unknownGpu) {
+          const anonRegion = isAnonymous && (s.region_label || s.region)
+            ? ` · 机房 ${s.region_label || s.region}${s.zone ? ` [${s.zone}]` : ''}`
+            : '';
           const stopHint = isAnonymous && s.endpoint ? `；请在终端执行 colab stop -s ${s.endpoint} 释放。` : '，请核对算力消费或直接关机停费。';
-          subText = `${variant || 'GPU'} 型号未知，费率待核验（endpoint: ${s.endpoint || '未知'}）${stopHint}`;
+          subText = `${variant || 'GPU'} 型号未知，费率待核验（endpoint: ${s.endpoint || '未知'}${anonRegion}）${stopHint}`;
         } else if (isAnonymous) {
-          subText = `检测到未登记本地会话名的云端实例（endpoint: ${s.endpoint || '未知'}），请在终端执行 colab stop -s ${s.endpoint || '<endpoint>'} 释放。`;
+          const anonRegion = (s.region_label || s.region)
+            ? ` · 机房 ${s.region_label || s.region}${s.zone ? ` [${s.zone}]` : ''}`
+            : '';
+          subText = `检测到未登记本地会话名的云端实例（endpoint: ${s.endpoint || '未知'}${anonRegion}），请在终端执行 colab stop -s ${s.endpoint || '<endpoint>'} 释放。`;
         } else if (isCpu) {
           subText = `低耗 CPU 机器（约 ${sp?.ccu_per_hour ?? 0.08} CCU/h），专用于预下载模型到 Google Drive 或上传数据集，比 GPU 省 90%+ 算力。`;
         } else if (isConnected && h?.status === 'ready') {
@@ -1623,7 +1661,10 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
 
         if (!isAnonymous && state.expandedMachineDetails.has(s.name)) {
           const det = el('div', 'machine-details');
-          const infoText = `实例 ID：${s.endpoint || '未知'}${isManagedConnected ? ` · 本地端口 127.0.0.1:${t.local_port}（每 ${t.keepalive_interval}s 自动保活）` : isExternalConnected ? ` · 外部端口 127.0.0.1:${t.local_port}` : ''}`;
+          const regionPart = (s.region_label || s.region)
+            ? ` · 机房 ${s.region_label || s.region}${s.zone ? ` [${s.zone}]` : ''}`
+            : '';
+          const infoText = `实例 ID：${s.endpoint || '未知'}${regionPart}${isManagedConnected ? ` · 本地端口 127.0.0.1:${t.local_port}（每 ${t.keepalive_interval}s 自动保活）` : isExternalConnected ? ` · 外部端口 127.0.0.1:${t.local_port}` : ''}`;
           det.appendChild(el('span', 'mono', infoText));
           if (isManagedConnected) {
             det.appendChild(makeButton('仅断开本地连接', 'btn btn-sm', () => disconnectTunnel()));
@@ -1699,6 +1740,150 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         txt.textContent = '未连接本地服务';
         tabDot.style.display = 'none';
         updatePlayViewContext();
+      }
+    }
+
+    function renderNetworkRoute() {
+      const strip = document.getElementById('networkRouteStrip');
+      if (!strip) return;
+      const latest = state.networkRoute;
+      const lastOk = state.lastSuccessNetworkRoute;
+      const isStale = Boolean(state.networkRouteStale && lastOk);
+      const displayRoute = isStale ? lastOk : latest;
+      const proxySource = latest || lastOk;
+      strip.innerHTML = '';
+      strip.className = `route-strip${(displayRoute?.restricted_region || isStale) ? ' warn' : ''}`;
+
+      const top = el('div', 'route-strip-top');
+      const badges = el('div', 'route-strip-badges');
+
+      if (!displayRoute && state.networkRouteLoading) {
+        badges.appendChild(el('span', 'muted', '正在检测 Google / Colab 代理出口与调度池...'));
+      } else if (!displayRoute) {
+        badges.appendChild(el('span', 'muted', state.networkRouteError ? `网络出口检测失败：${state.networkRouteError}` : '网络出口暂不可用'));
+      } else {
+        const checkedClock = formatIsoClock(displayRoute.checked_at);
+        const exitCls = (displayRoute.restricted_region || isStale) ? 'badge warn' : (displayRoute.ok ? 'badge ok' : 'badge');
+        const exitBase = displayRoute.ok ? `Google 出口：${displayRoute.google_country_label}` : 'Google 出口：未识别';
+        const exitText = isStale ? `${exitBase}（已过期）` : exitBase;
+        const exitBadge = el('span', exitCls, exitText);
+        if (displayRoute.ok && displayRoute.probe_source) {
+          exitBadge.title = `基于 ${displayRoute.probe_source} 重定向结果识别（同为 *.google.com 域名，实际路由仍取决于本机代理分流规则）${checkedClock ? ` · 检测时间 ${checkedClock}` : ''}`;
+        } else if (checkedClock) {
+          exitBadge.title = `检测时间 ${checkedClock}`;
+        }
+        badges.appendChild(exitBadge);
+
+        if (latest && !latest.ok && latest.youtube_country_label) {
+          const ytBadge = el('span', 'badge', `YouTube 参考出口：${latest.youtube_country_label}`);
+          ytBadge.title = '仅来自 youtube.com；分流规则可能与 *.google.com 不同，不作为 Colab 受限地区判定依据';
+          badges.appendChild(ytBadge);
+        }
+
+        if (proxySource) {
+          const hasMalformedProxy = Boolean(proxySource.proxy_enabled && !proxySource.proxy_url);
+          const proxyDesc = hasMalformedProxy
+            ? '代理配置异常'
+            : (proxySource.proxy_enabled ? `代理 ${(proxySource.proxy_url || '').replace(/^https?:\/\//, '')}` : '本机直连');
+          const latencyPart = (!isStale && proxySource.latency_ms != null) ? ` · ${proxySource.latency_ms}ms` : '';
+          badges.appendChild(el('span', hasMalformedProxy ? 'badge warn' : 'badge', `${proxyDesc}${latencyPart}`));
+        }
+
+        const poolBadge = el('span', 'badge', '调度池：全球 GCP 共享池（跨区自动分配）');
+        poolBadge.title = (proxySource || displayRoute).scheduling_summary || '';
+        badges.appendChild(poolBadge);
+
+        if (isStale && checkedClock) {
+          badges.appendChild(el('span', 'muted', `上次成功：${checkedClock}`));
+        }
+
+        const recentSource = latest || lastOk;
+        const recentRegions = Array.isArray(recentSource?.recent_regions) ? recentSource.recent_regions : [];
+        if (recentRegions.length) {
+          const recText = `近期实际落地：${recentRegions.slice(0, 4).join(' / ')}`;
+          const recSpan = el('span', 'muted', recText);
+          const allocDetails = (recentSource.recent_allocations || [])
+            .slice(0, 6)
+            .map(a => `${a.hardware} -> ${a.region_label || a.region}${a.seen_at ? ` (${a.seen_at})` : ''}`)
+            .join('\n');
+          if (allocDetails) recSpan.title = allocDetails;
+          badges.appendChild(recSpan);
+        }
+      }
+
+      const refreshBtn = makeButton(
+        state.networkRouteLoading ? '检测中...' : '刷新出口',
+        'btn btn-ghost btn-sm',
+        () => loadNetworkRoute({ refresh: true, notify: true })
+      );
+      refreshBtn.disabled = state.networkRouteLoading;
+      top.append(badges, refreshBtn);
+      strip.appendChild(top);
+
+      if (isStale && state.networkRouteError) {
+        const staleLine = el('div', 'muted', `⚠️ 最新出口刷新失败（显示上次成功结果，可能已过时）：${state.networkRouteError}`);
+        staleLine.style.color = '#fde68a';
+        strip.appendChild(staleLine);
+      } else if (displayRoute?.warning) {
+        const warnLine = el('div', 'muted', `⚠️ ${displayRoute.warning}`);
+        warnLine.style.color = '#fde68a';
+        strip.appendChild(warnLine);
+      } else if (latest && !latest.ok && latest.probe_error) {
+        strip.appendChild(el('div', 'muted', `提示：${summarizeError(latest.probe_error, 120)}`));
+      }
+
+      const details = document.createElement('details');
+      details.className = 'subtle-details';
+      details.style.marginTop = '0';
+      if (state.routeDetailsOpen) details.open = true;
+      details.addEventListener('toggle', () => { state.routeDetailsOpen = details.open; });
+      const sum = document.createElement('summary');
+      sum.textContent = 'Colab 是按国家绑卡池吗？换代理国家能更容易排到卡吗？';
+      const ul = document.createElement('ul');
+      ul.className = 'route-explain';
+      [
+        '不是按代理国家硬绑定的：Colab 后台会从全球 GCP 闲置池跨区自动分配（例如美中 us-central1、美东 us-east4、美西 us-west4、台湾 asia-east1、新加坡 asia-southeast1）。',
+        '换代理国家主要影响控制面与 SSH 隧道延迟，以及避开受限地区（如香港/大陆）；并不能靠切国家解锁额外的 L4 库存，卡位主要看当下全球闲置池与美国高峰时段。',
+        '开出机器后，下方每台机器卡片都会直接显示本次实际分配到的 GCP 机房地区。',
+      ].forEach(line => {
+        const li = document.createElement('li');
+        li.textContent = line;
+        ul.appendChild(li);
+      });
+      details.append(sum, ul);
+      strip.appendChild(details);
+    }
+
+    async function loadNetworkRoute({ refresh = false, notify = false } = {}) {
+      const seq = (state.networkRouteSeq += 1);
+      state.networkRouteLoading = true;
+      renderNetworkRoute();
+      try {
+        const r = await api(`/api/v1/network/route${refresh ? '?refresh=true' : ''}`);
+        if (seq !== state.networkRouteSeq) return;
+        state.networkRoute = r;
+        if (r.ok) {
+          state.lastSuccessNetworkRoute = r;
+          state.networkRouteStale = false;
+          state.networkRouteError = '';
+        } else {
+          state.networkRouteError = summarizeError(r.probe_error || '未能识别 Google 出口地区', 120);
+          state.networkRouteStale = Boolean(state.lastSuccessNetworkRoute);
+        }
+        if (notify) {
+          if (r.ok) showToast(`当前 Google 出口：${r.google_country_label}${r.latency_ms != null ? `（${r.latency_ms}ms）` : ''}`);
+          else showToast(r.probe_error || '未能识别 Google 出口地区', 'err');
+        }
+      } catch (e) {
+        if (seq !== state.networkRouteSeq) return;
+        state.networkRouteStale = Boolean(state.lastSuccessNetworkRoute);
+        state.networkRouteError = summarizeError(e.message, 120);
+        if (notify) showToast(`刷新出口失败：${state.networkRouteError}`, 'err');
+      } finally {
+        if (seq === state.networkRouteSeq) {
+          state.networkRouteLoading = false;
+          renderNetworkRoute();
+        }
       }
     }
 
@@ -3298,6 +3483,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
 
     async function boot() {
       renderChat();
+      loadNetworkRoute();
       const results = await Promise.allSettled([
         loadOverview(),
         loadMachines(),

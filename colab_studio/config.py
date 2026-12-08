@@ -25,12 +25,24 @@ def validate_safe_identifier(value: str, label: str = "标识符") -> str:
 def ensure_loopback_no_proxy(env: dict[str, str] | None = None) -> dict[str, str]:
     """Return an env dict that bypasses proxies for localhost/127.0.0.1 and includes ~/.local/bin on PATH."""
     out = dict(os.environ if env is None else env)
-    for key in ("no_proxy", "NO_PROXY"):
-        existing = [item.strip() for item in out.get(key, "").split(",") if item.strip()]
-        for host in ("localhost", "127.0.0.1"):
-            if host not in existing:
-                existing.append(host)
-        out[key] = ",".join(existing)
+    has_proxy_env = any(
+        val and (key.lower().endswith("_proxy") or key.lower() == "no_proxy")
+        for key, val in out.items()
+    )
+    if has_proxy_env:
+        # Preserve Requests/curl precedence (lowercase `no_proxy` wins when both are set)
+        # without ever letting a generated lowercase `no_proxy` shadow an uppercase `NO_PROXY`.
+        effective = out.get("no_proxy") or out.get("NO_PROXY") or ""
+        if effective == "*":
+            joined = "*"
+        else:
+            existing = [item.strip() for item in effective.split(",") if item.strip()]
+            for host in ("localhost", "127.0.0.1"):
+                if host not in existing:
+                    existing.append(host)
+            joined = ",".join(existing)
+        out["no_proxy"] = joined
+        out["NO_PROXY"] = joined
 
     local_bin = str(Path.home() / ".local" / "bin")
     path_parts = [p for p in out.get("PATH", "").split(os.pathsep) if p]

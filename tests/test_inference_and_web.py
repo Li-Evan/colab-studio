@@ -1217,3 +1217,510 @@ def test_review_regressions_cancellation_isolation_pagination_and_cli_cache(
         up_task = up_resp.json()
         assert up_task["meta"]["session"] == "gpu-t4-meta"
         assert up_task["meta"]["gpu"] == "T4"
+
+
+def test_network_route_probe_region_decoding_and_api_caching(tmp_path: Path) -> None:
+    from colab_studio.colab_cli import SessionInfo, parse_session_line
+    from colab_studio.network import (
+        detect_google_proxy_route,
+        parse_colab_endpoint_region,
+        parse_recent_colab_allocations,
+        redact_proxy_url,
+    )
+
+    # 1) Endpoint GCP region decoding covers real US & Asia clusters and ignores unknown IDs
+    assert parse_colab_endpoint_region("gpu-t4-s-usw4a3-3a4g696x24n36") == {
+        "region": "us-west4",
+        "zone": "us-west4-a",
+        "region_label": "美国·内华达 (us-west4)",
+    }
+    assert parse_colab_endpoint_region("m-s-ase1a0-v1lq62cm7dqc") == {
+        "region": "asia-east1",
+        "zone": "asia-east1-a",
+        "region_label": "台湾·彰化 (asia-east1)",
+    }
+    assert parse_colab_endpoint_region("gpu-t4-s-ass1c0-1im0afxzljdqq") == {
+        "region": "asia-southeast1",
+        "zone": "asia-southeast1-c",
+        "region_label": "新加坡 (asia-southeast1)",
+    }
+    assert parse_colab_endpoint_region("m-s-usc1c9-2fkno1etwfg4q")["region"] == "us-central1"
+    assert parse_colab_endpoint_region("custom-unknown-ep") == {"region": "", "zone": "", "region_label": ""}
+
+    # SessionInfo automatically populates region & region_label from endpoint
+    parsed = parse_session_line("[gpu-t4] gpu-t4-s-usw4a3-3a4g696x24n36 | Hardware: T4 | Variant: GPU")
+    assert parsed is not None
+    assert parsed.region == "us-west4"
+    assert parsed.zone == "us-west4-a"
+    assert "美国·内华达" in parsed.region_label
+    assert SessionInfo(name="x", exists=True, endpoint="m-s-use4a8-30jdm82yrfhe9").to_dict()["region"] == "us-east4"
+
+    # 2) Proxy credential redaction
+    assert redact_proxy_url("http://user:secret@127.0.0.1:7897") == "http://127.0.0.1:7897"
+    assert redact_proxy_url("socks5://127.0.0.1:7897") == "socks5://127.0.0.1:7897"
+    assert redact_proxy_url("") == ""
+
+    # 3) Recent Colab allocations parsed cleanly from colab.log tail
+    fake_log = tmp_path / "colab.log"
+    fake_log.write_text(
+        (
+            "2026-12-07 18:09:43,000 - DEBUG - Response Body: )]}'\n"
+            '{"assignments":[{"endpoint":"gpu-t4-s-usw4a3-2p6z","variant":1,"accelerator":"T4","runtimeProxyInfo":{"url":"https://8080-gpu-t4-s-usw4a3-2p6z.us-west4.prod.r.colab.dev"}}]}\n'
+            "2026-12-07 18:28:51,000 - DEBUG - Response Body: )]}'\n"
+            '{"assignments":[{"endpoint":"gpu-t4-s-ass1c0-1im0","variant":1,"accelerator":"NONE","runtimeProxyInfo":{"url":"https://8080-gpu-t4-s-ass1c0-1im0.asia-southeast1.prod.r.colab.dev"}}]}\n'
+            "2026-12-07 20:20:39,000 - DEBUG - Response Body: )]}'\n"
+            '{"assignments":[{"endpoint":"m-s-usc1c9-2fkn","variant":0,"accelerator":"NONE","runtimeProxyInfo":{"url":"https://8080-m-s-usc1c9-2fkn.us-central1.prod.r.colab.dev"}}]}\n'
+        ),
+        encoding="utf-8",
+    )
+    allocs = parse_recent_colab_allocations(log_path=fake_log, limit=5)
+    assert [a["region"] for a in allocs] == ["us-central1", "asia-southeast1", "us-west4"]
+    assert allocs[0]["hardware"] == "CPU"
+    assert allocs[1]["hardware"] == "GPU"  # variant=1 + accelerator=NONE classified as GPU!
+    assert allocs[2]["hardware"] == "T4"
+
+    # 4) Google exit country probe: news.google.com 302 -> CA; HK -> restricted warning; fallback to youtube.com GL
+    def _ca_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "news.google.com":
+            return httpx.Response(302, headers={"location": "https://news.google.com/home?hl=en-CA&gl=CA&ceid=CA:en"})
+        return httpx.Response(404)
+
+    res_ca = detect_google_proxy_route(
+        transport=httpx.MockTransport(_ca_handler),
+        log_path=fake_log,
+        proxy_url_override="http://alice:pw@127.0.0.1:7897",
+    )
+    assert res_ca["ok"] is True
+    assert res_ca["google_country_code"] == "CA"
+    assert res_ca["google_country_label"] == "加拿大 (CA)"
+    assert res_ca["restricted_region"] is False
+    assert res_ca["proxy_url"] == "http://127.0.0.1:7897"
+    assert res_ca["recent_regions"] == ["us-central1", "asia-southeast1", "us-west4"]
+
+    def _hk_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "news.google.com":
+            return httpx.Response(302, headers={"location": "https://news.google.com/home?hl=en-GB&gl=HK&ceid=HK:en"})
+        return httpx.Response(404)
+
+    res_hk = detect_google_proxy_route(
+        transport=httpx.MockTransport(_hk_handler),
+        log_path=fake_log,
+        proxy_url_override="",
+    )
+    assert res_hk["google_country_code"] == "HK"
+    assert res_hk["restricted_region"] is True
+    assert res_hk["warning"] and "区域限制" in res_hk["warning"]
+
+    def _yt_only_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "news.google.com":
+            return httpx.Response(429)
+        if request.url.host == "www.youtube.com":
+            return httpx.Response(200, text='<html>var ytcfg = {"GL":"HK","hl":"en"};</html>')
+        return httpx.Response(404)
+
+    # YouTube-only observation must NOT populate google_country_code or trigger a Colab warning
+    res_yt_only = detect_google_proxy_route(
+        transport=httpx.MockTransport(_yt_only_handler),
+        log_path=fake_log,
+        proxy_url_override="",
+    )
+    assert res_yt_only["ok"] is False
+    assert res_yt_only["google_country_code"] == ""
+    assert res_yt_only["restricted_region"] is False
+    assert res_yt_only["warning"] is None
+    assert res_yt_only["youtube_country_code"] == "HK"
+    assert res_yt_only["youtube_country_label"] == "香港 (HK)"
+    assert res_yt_only["probe_error"] and "YouTube" in res_yt_only["probe_error"]
+
+    # 5) FastAPI /api/v1/network/route caches within TTL and refreshes on ?refresh=true
+    calls = {"count": 0}
+
+    def _fake_detector(_proxy_url: str) -> dict[str, object]:
+        calls["count"] += 1
+        return {
+            "ok": True,
+            "proxy_enabled": True,
+            "proxy_url": "http://127.0.0.1:7897",
+            "google_country_code": "US" if calls["count"] > 1 else "TW",
+            "google_country_label": "美国 (US)" if calls["count"] > 1 else "台湾 (TW)",
+            "restricted_region": False,
+            "recent_regions": ["us-west4"],
+            "recent_allocations": [],
+        }
+
+    models_file = tmp_path / "models.yaml"
+    models_file.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg = load_settings(models_file=models_file, state_dir=tmp_path / "state", output_dir=tmp_path / "out")
+    app = create_app(settings=cfg, route_detector=_fake_detector)
+    with TestClient(app) as tc:
+        r1 = tc.get("/api/v1/network/route")
+        assert r1.status_code == 200 and r1.json()["google_country_code"] == "TW"
+        r2 = tc.get("/api/v1/network/route")
+        assert r2.status_code == 200 and r2.json()["google_country_code"] == "TW"
+        assert calls["count"] == 1  # served from 60s cache
+        r3 = tc.get("/api/v1/network/route?refresh=true")
+        assert r3.status_code == 200 and r3.json()["google_country_code"] == "US"
+        assert calls["count"] == 2
+
+
+def test_network_route_security_proxy_semantics_public_logs_and_concurrency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import os
+    import threading
+
+    from colab_studio import network
+    from colab_studio.network import (
+        detect_google_proxy_route,
+        get_effective_https_proxy,
+        parse_recent_colab_allocations,
+        redact_proxy_url,
+    )
+
+    # Clear proxy env vars for deterministic resolution tests
+    for key in list(os.environ):
+        if key.lower().endswith("_proxy") or key.lower() == "no_proxy":
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(network.urllib.request, "proxy_bypass", lambda _host: False)
+
+    # 1) Requests-compatible proxy precedence + ensure_loopback_no_proxy parity
+    from colab_studio.config import ensure_loopback_no_proxy
+
+    # Clean env: ensure_loopback_no_proxy does NOT inject `no_proxy`, preserving OS system proxy lookup
+    clean_cli_env = ensure_loopback_no_proxy({})
+    assert "no_proxy" not in clean_cli_env and "NO_PROXY" not in clean_cli_env
+    monkeypatch.setattr(network.urllib.request, "getproxies", lambda: {"https": "http://127.0.0.1:7897"})
+    assert get_effective_https_proxy() == "http://127.0.0.1:7897"
+
+    # Only HTTP_PROXY set: HTTPS URL must NOT fall back to HTTP_PROXY
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8001")
+    assert get_effective_https_proxy() == ""
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+
+    # Only ALL_PROXY set: HTTPS URL uses ALL_PROXY
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    assert get_effective_https_proxy() == "socks5://127.0.0.1:1080"
+
+    # HTTPS_PROXY overrides ALL_PROXY
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+    assert get_effective_https_proxy() == "http://127.0.0.1:7897"
+
+    # Uppercase NO_PROXY=google.com must NOT be shadowed by lowercase loopback-only no_proxy
+    monkeypatch.setenv("NO_PROXY", "google.com")
+    cli_env_upper = ensure_loopback_no_proxy()
+    assert "google.com" in cli_env_upper["no_proxy"]
+    assert get_effective_https_proxy() == ""
+
+    # Wildcard NO_PROXY=* stays "*" so urllib/Requests still honors wildcard bypass,
+    # whereas trailing-comma / whitespace / mixed lists stay non-global (NOT rewritten to "*").
+    monkeypatch.setenv("NO_PROXY", "*")
+    assert ensure_loopback_no_proxy()["no_proxy"] == "*"
+    assert get_effective_https_proxy() == ""
+
+    for non_global in ("*,", " * ", ",*", "*,localhost"):
+        monkeypatch.setenv("NO_PROXY", non_global)
+        assert ensure_loopback_no_proxy()["no_proxy"] != "*"
+        assert get_effective_https_proxy() == "http://127.0.0.1:7897"
+
+    # Mixed-case empty override `HTTPS_proxy=""` clears uppercase `HTTPS_PROXY` (CPython urllib semantics)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("HTTPS_proxy", "")
+    assert get_effective_https_proxy() == "socks5://127.0.0.1:1080"  # fell back to ALL_PROXY
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    assert get_effective_https_proxy() == ""
+    monkeypatch.delenv("HTTPS_proxy", raising=False)
+
+    # Port-qualified `no_proxy=google.com:443` must NOT bypass `https://colab.research.google.com` (Requests semantics)
+    monkeypatch.setenv("no_proxy", "google.com:443")
+    assert get_effective_https_proxy() == "http://127.0.0.1:7897"
+
+    monkeypatch.setenv("no_proxy", "localhost, example.com")
+    assert get_effective_https_proxy() == "http://127.0.0.1:7897"
+    monkeypatch.setenv("no_proxy", "localhost, .google.com")
+    assert get_effective_https_proxy() == ""
+
+    for key in ("HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+
+    # 2) Credential-safe error paths: unsupported scheme + malformed URL + 503 never leak credentials/query tokens
+    assert redact_proxy_url("http://user:pw@127.0.0.1:notaport?token=tok999") == ""
+    res_bad_scheme = detect_google_proxy_route(
+        proxy_url_override="ftp://alice:supersecret@127.0.0.1:9999?token=tok999",
+        log_path=tmp_path / "missing.log",
+    )
+    assert res_bad_scheme["ok"] is False
+    assert res_bad_scheme["proxy_url"] == "ftp://127.0.0.1:9999"
+    assert res_bad_scheme["probe_error"]
+    for leaked in ("alice", "supersecret", "tok999"):
+        assert leaked not in res_bad_scheme["probe_error"]
+
+    res_bad_url = detect_google_proxy_route(
+        proxy_url_override="http://bob:pwsecret@127.0.0.1:notaport?token=tok888",
+        log_path=tmp_path / "missing.log",
+    )
+    assert res_bad_url["ok"] is False
+    assert res_bad_url["proxy_url"] == ""
+    assert res_bad_url["probe_error"]
+    for leaked in ("bob", "pwsecret", "tok888"):
+        assert leaked not in res_bad_url["probe_error"]
+
+    # 3) Offline SOCKS client construction (proves httpx[socks] / socksio works in standard install) & trust_env=False
+    constructed: list[dict[str, object]] = []
+    real_client_cls = httpx.Client
+
+    def _recording_client(*args: object, **kwargs: object) -> httpx.Client:
+        constructed.append(dict(kwargs))
+        client = real_client_cls(*args, **kwargs)
+
+        def _fake_get(url: str, **_kw: object) -> httpx.Response:
+            return httpx.Response(302, headers={"location": "https://news.google.com/home?hl=en-GB&gl=JP&ceid=JP:en"})
+
+        client.get = _fake_get  # type: ignore[method-assign]
+        return client
+
+    monkeypatch.setattr(network.httpx, "Client", _recording_client)
+    res_socks = detect_google_proxy_route(
+        proxy_url_override="socks5://carol:s3cr3t@127.0.0.1:1080",
+        log_path=tmp_path / "missing.log",
+    )
+    assert res_socks["ok"] is True
+    assert res_socks["google_country_code"] == "JP"
+    assert res_socks["proxy_url"] == "socks5://127.0.0.1:1080"
+    assert constructed[-1]["proxy"] == "socks5://carol:s3cr3t@127.0.0.1:1080"
+    assert constructed[-1]["trust_env"] is False
+    monkeypatch.setattr(network.httpx, "Client", real_client_cls)
+
+    # 4) Safe log reader: rejects leaf symlink, parent symlink, FIFO, caps tail reads, and parses public API runtimes
+    real_dir = tmp_path / "real_logs"
+    real_dir.mkdir()
+    public_log = real_dir / "colab.log"
+    public_log.write_text(
+        (
+            "2026-12-08 09:00:00,000 - colab_cli.client - DEBUG - Response Body: {\n"
+            '  "nextPageToken": "page-2",\n'
+            '  "runtimes": [\n'
+            "    {\n"
+            '      "name": "runtimes/gpu-l4-s-use4b1-abc123",\n'
+            '      "connectionInfo": {\n'
+            '        "url": "https://8080-gpu-l4-s-use4b1-abc123.us-east4.prod.r.colab.dev",\n'
+            '        "token": "tok",\n'
+            '        "expireTime": "2026-12-08T12:00:00Z"\n'
+            "      },\n"
+            '      "runtimeSpec": {\n'
+            '        "variant": "VARIANT_GPU",\n'
+            '        "accelerator": "L4",\n'
+            '        "shape": "SHAPE_STANDARD"\n'
+            "      }\n"
+            "    }\n"
+            "  ]\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    pub_allocs = parse_recent_colab_allocations(log_path=public_log, limit=5)
+    assert len(pub_allocs) == 1
+    assert pub_allocs[0]["endpoint"] == "gpu-l4-s-use4b1-abc123"
+    assert pub_allocs[0]["hardware"] == "L4"
+    assert pub_allocs[0]["region"] == "us-east4"
+    assert pub_allocs[0]["zone"] == "us-east4-b"
+    assert pub_allocs[0]["seen_at"] == "2026-12-08 09:00:00"
+
+    leaf_link = tmp_path / "leaf_link.log"
+    leaf_link.symlink_to(public_log)
+    assert parse_recent_colab_allocations(log_path=leaf_link) == []
+
+    dir_link = tmp_path / "dir_link"
+    dir_link.symlink_to(real_dir)
+    assert parse_recent_colab_allocations(log_path=dir_link / "colab.log") == []
+
+    fifo_path = tmp_path / "pipe.log"
+    os.mkfifo(fifo_path)
+    assert parse_recent_colab_allocations(log_path=fifo_path) == []
+
+    big_log = tmp_path / "big.log"
+    # Padding > 512 KiB before a tail entry verifies bounded tail read
+    padding = ("2026-12-01 00:00:00 - DEBUG - padding line\n" * 16000)
+    tail_entry = (
+        "2026-12-08 11:00:00,000 - DEBUG - Response Body: )]}'\n"
+        '{"assignments":[{"endpoint":"gpu-t4-s-usw1a0-tail","variant":1,"accelerator":"T4"}]}\n'
+    )
+    big_log.write_text(padding + tail_entry, encoding="utf-8")
+    assert big_log.stat().st_size > network._MAX_LOG_TAIL_BYTES
+    tail_allocs = parse_recent_colab_allocations(log_path=big_log, limit=5)
+    assert len(tail_allocs) == 1 and tail_allocs[0]["region"] == "us-west1"
+
+    # 5) Concurrency + credential-fingerprint cache invalidation + 503 non-leakage on /api/v1/network/route
+    active_proxy = {"url": "http://user-a:pwA@127.0.0.1:7897"}
+    monkeypatch.setattr(network.urllib.request, "getproxies", lambda: {"https": active_proxy["url"]})
+
+    a_started = threading.Event()
+    release_a = threading.Event()
+    detector_calls: list[str] = []
+
+    def _racy_detector(proxy_url: str) -> dict[str, object]:
+        detector_calls.append(proxy_url)
+        if "user-a" in proxy_url:
+            a_started.set()
+            release_a.wait(timeout=5.0)
+            return {"ok": True, "google_country_code": "US", "proxy_url": "http://127.0.0.1:7897"}
+        return {"ok": True, "google_country_code": "JP", "proxy_url": "http://127.0.0.1:7897"}
+
+    models_file = tmp_path / "models.yaml"
+    models_file.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg = load_settings(models_file=models_file, state_dir=tmp_path / "state2", output_dir=tmp_path / "out2")
+    app = create_app(settings=cfg, route_detector=_racy_detector)
+
+    async def _run_concurrency_probe() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
+            task_a = asyncio.create_task(ac.get("/api/v1/network/route"))
+            while not a_started.is_set():
+                await asyncio.sleep(0.01)
+
+            # Switch proxy credentials at the SAME host:port while A is still in flight
+            active_proxy["url"] = "http://user-b:pwB@127.0.0.1:7897"
+            resp_b = await ac.get("/api/v1/network/route?refresh=true")
+            assert resp_b.status_code == 200
+            assert resp_b.json()["google_country_code"] == "JP"
+
+            # Now let slow probe A finish; it must NOT overwrite B's cache
+            release_a.set()
+            resp_a = await task_a
+            assert resp_a.status_code == 200
+            assert resp_a.json()["google_country_code"] == "US"
+
+            # Subsequent cached read must still serve B (JP), not A (US)
+            resp_cached = await ac.get("/api/v1/network/route")
+            assert resp_cached.status_code == 200
+            assert resp_cached.json()["google_country_code"] == "JP"
+
+            # Credential change on same host:port invalidates cache without ?refresh=true
+            active_proxy["url"] = "http://user-c:pwC@127.0.0.1:7897"
+            resp_c = await ac.get("/api/v1/network/route")
+            assert resp_c.status_code == 200
+            assert len(detector_calls) == 3
+
+    asyncio.run(_run_concurrency_probe())
+
+    # 6) Cache-hit snapshot race: pausing in log read must still return the matched proxy A payload, not B
+    from colab_studio import web as web_mod
+
+    cache_race_proxy = {"url": "http://127.0.0.1:7897"}
+    monkeypatch.setattr(network.urllib.request, "getproxies", lambda: {"https": cache_race_proxy["url"]})
+    log_read_entered = threading.Event()
+    log_read_release = threading.Event()
+
+    def _fake_default_detect(*, proxy_url_override: str | None = None, **_kwargs: object) -> dict[str, object]:
+        resolved = cache_race_proxy["url"] if proxy_url_override is None else proxy_url_override
+        is_b = resolved.endswith(":7898")
+        return {
+            "ok": True,
+            "proxy_enabled": bool(resolved),
+            "proxy_url": resolved,
+            "google_country_code": "JP" if is_b else "US",
+            "google_country_label": "日本 (JP)" if is_b else "美国 (US)",
+            "restricted_region": False,
+            "recent_regions": [],
+            "recent_allocations": [],
+        }
+
+    def _blocking_allocs(*_args: object, **_kwargs: object) -> list[dict[str, str]]:
+        log_read_entered.set()
+        log_read_release.wait(timeout=5.0)
+        return []
+
+    monkeypatch.setattr(web_mod, "detect_google_proxy_route", _fake_default_detect)
+    monkeypatch.setattr(web_mod, "parse_recent_colab_allocations", _blocking_allocs)
+    app_snap = create_app(settings=cfg)
+
+    async def _run_cache_snapshot_race() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_snap), base_url="http://test") as ac:
+            r_init = await ac.get("/api/v1/network/route")
+            assert r_init.status_code == 200 and r_init.json()["google_country_code"] == "US"
+
+            # Trigger cache hit for proxy A; it blocks while reading recent allocations
+            hit_task = asyncio.create_task(ac.get("/api/v1/network/route"))
+            while not log_read_entered.is_set():
+                await asyncio.sleep(0.01)
+
+            # Switch to proxy B and refresh, replacing route_cache_payload with JP
+            cache_race_proxy["url"] = "http://127.0.0.1:7898"
+            r_refresh = await ac.get("/api/v1/network/route?refresh=true")
+            assert r_refresh.status_code == 200 and r_refresh.json()["google_country_code"] == "JP"
+
+            # Release the paused cache hit; it MUST still return proxy A's snapshot (US), not B (JP)
+            log_read_release.set()
+            r_hit = await hit_task
+            assert r_hit.status_code == 200
+            assert r_hit.json()["google_country_code"] == "US"
+            assert r_hit.json()["proxy_url"] == "http://127.0.0.1:7897"
+
+    asyncio.run(_run_cache_snapshot_race())
+
+    # 7) A -> B -> A proxy flip during dispatch must still probe & cache A (never B under A's fingerprint)
+    aba_proxy = {"url": "http://127.0.0.1:7897"}
+    monkeypatch.setattr(network.urllib.request, "getproxies", lambda: {"https": aba_proxy["url"]})
+    seen_overrides: list[str | None] = []
+
+    def _aba_detect(*, proxy_url_override: str | None = None, **_kwargs: object) -> dict[str, object]:
+        seen_overrides.append(proxy_url_override)
+        # Simulate external flip to B and back to A while worker is running
+        aba_proxy["url"] = "http://127.0.0.1:7898"
+        aba_proxy["url"] = "http://127.0.0.1:7897"
+        return {
+            "ok": True,
+            "proxy_enabled": bool(proxy_url_override),
+            "proxy_url": proxy_url_override or "",
+            "google_country_code": "US" if (proxy_url_override or "").endswith(":7897") else "JP",
+            "google_country_label": "美国 (US)",
+            "restricted_region": False,
+            "recent_regions": [],
+            "recent_allocations": [],
+        }
+
+    monkeypatch.setattr(web_mod, "detect_google_proxy_route", _aba_detect)
+    monkeypatch.setattr(web_mod, "parse_recent_colab_allocations", lambda **_kw: [])
+    app_aba = create_app(settings=cfg)
+    with TestClient(app_aba) as tc:
+        r_aba = tc.get("/api/v1/network/route")
+        assert r_aba.status_code == 200
+        assert r_aba.json()["proxy_url"] == "http://127.0.0.1:7897"
+        assert r_aba.json()["google_country_code"] == "US"
+        assert seen_overrides == ["http://127.0.0.1:7897"]
+
+    # Also verify injected route_detector receives the captured proxy A (cannot cache B under A on A -> B -> A flip)
+    injected_seen: list[str] = []
+
+    def _aba_injected(proxy_url: str) -> dict[str, object]:
+        injected_seen.append(proxy_url)
+        aba_proxy["url"] = "http://127.0.0.1:7898"
+        aba_proxy["url"] = "http://127.0.0.1:7897"
+        return {
+            "ok": True,
+            "proxy_enabled": bool(proxy_url),
+            "proxy_url": proxy_url,
+            "google_country_code": "US" if proxy_url.endswith(":7897") else "JP",
+            "google_country_label": "美国 (US)",
+            "restricted_region": False,
+            "recent_regions": [],
+            "recent_allocations": [],
+        }
+
+    app_aba_inj = create_app(settings=cfg, route_detector=_aba_injected)
+    with TestClient(app_aba_inj) as tc:
+        r_aba_inj = tc.get("/api/v1/network/route")
+        assert r_aba_inj.status_code == 200
+        assert r_aba_inj.json()["google_country_code"] == "US"
+        assert injected_seen == ["http://127.0.0.1:7897"]
+
+    # 503 error detail never exposes raw exception strings containing credentials
+    def _exploding_detector(_proxy_url: str) -> dict[str, object]:
+        raise RuntimeError("boom http://secretuser:secretpass@127.0.0.1:7897?token=topsecret")
+
+    app_err = create_app(settings=cfg, route_detector=_exploding_detector)
+    with TestClient(app_err) as tc:
+        r_err = tc.get("/api/v1/network/route")
+        assert r_err.status_code == 503
+        detail = r_err.json()["detail"]
+        for secret in ("secretuser", "secretpass", "topsecret", "boom"):
+            assert secret not in detail

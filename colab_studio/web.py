@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -27,6 +29,12 @@ from colab_studio.inference import (
 )
 from colab_studio.jobs import LocalTaskManager
 from colab_studio.meter import BillingMeter
+from colab_studio.network import (
+    detect_google_proxy_route,
+    fingerprint_proxy_url,
+    get_effective_https_proxy,
+    parse_recent_colab_allocations,
+)
 from colab_studio.prepare import WorkstationManager, resolve_active_remote_url
 from colab_studio.registry import Capability, ModelRegistry, ModelSpec, evaluate_deploy_gpu, evaluate_download_gpu
 from colab_studio.training import TrainingManager, TrainStartParams
@@ -165,6 +173,7 @@ def create_app(
     generate_timeout: float | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     colab_client: ColabClient | None = None,
+    route_detector: Callable[[str], dict[str, Any]] | None = None,
 ) -> FastAPI:
     explicit_remote_override = bool(remote_url and remote_url.strip()) or bool(os.getenv("REMOTE_URL", "").strip())
     if settings is not None:
@@ -219,6 +228,17 @@ def create_app(
     application.state.tasks = tasks
     application.state.inference = inference
     active_drive_refresh: asyncio.Task[dict[str, Any]] | None = None
+    active_route_probe: asyncio.Task[dict[str, Any]] | None = None
+    active_route_probe_fp: str | None = None
+    active_route_probe_gen: int = 0
+    route_cache_payload: dict[str, Any] | None = None
+    route_cache_ts: float = 0.0
+    route_cache_fp: str | None = None
+
+    def _default_route_detector(proxy_url: str) -> dict[str, Any]:
+        return detect_google_proxy_route(proxy_url_override=proxy_url)
+
+    effective_route_detector = route_detector or _default_route_detector
 
     application.mount("/images", StaticFiles(directory=str(inference.images_dir)), name="images")
     application.mount("/videos", StaticFiles(directory=str(inference.videos_dir)), name="videos")
@@ -270,6 +290,77 @@ def create_app(
     @application.get("/api/v1/doctor")
     async def doctor() -> dict[str, Any]:
         return await asyncio.to_thread(client_cli.doctor)
+
+    @application.get("/api/v1/network/route")
+    async def network_route(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        nonlocal active_route_probe, active_route_probe_fp, active_route_probe_gen
+        nonlocal route_cache_payload, route_cache_ts, route_cache_fp
+        now = time.monotonic()
+        # Resolve the proxy ONCE so the fingerprint and the worker probe cannot diverge on A -> B -> A flips.
+        captured_proxy = get_effective_https_proxy()
+        current_fp = fingerprint_proxy_url(captured_proxy)
+        if not refresh and route_cache_payload is not None and route_cache_fp == current_fp:
+            cached_payload = route_cache_payload
+            ttl = 60.0 if cached_payload.get("ok") else 5.0
+            if (now - route_cache_ts) < ttl:
+                if route_detector is None:
+                    fresh_allocs = await asyncio.to_thread(parse_recent_colab_allocations, limit=8)
+                    fresh_regions: list[str] = []
+                    for item in fresh_allocs:
+                        reg = item.get("region") or ""
+                        if reg and reg not in fresh_regions:
+                            fresh_regions.append(reg)
+                    return {
+                        **cached_payload,
+                        "recent_regions": fresh_regions[:5],
+                        "recent_allocations": fresh_allocs,
+                    }
+                return cached_payload
+
+        async def _do_probe(gen: int, probe_fp: str, probe_proxy: str) -> dict[str, Any]:
+            nonlocal route_cache_payload, route_cache_ts, route_cache_fp
+            result = await asyncio.to_thread(effective_route_detector, probe_proxy)
+            if gen == active_route_probe_gen:
+                route_cache_payload = result
+                route_cache_ts = time.monotonic()
+                route_cache_fp = probe_fp
+            return result
+
+        can_reuse_inflight = (
+            not refresh
+            and active_route_probe is not None
+            and not active_route_probe.done()
+            and active_route_probe_fp == current_fp
+        )
+        if can_reuse_inflight:
+            task_to_await = active_route_probe
+        else:
+            active_route_probe_gen += 1
+            gen = active_route_probe_gen
+            probe_fp = current_fp
+            task = asyncio.create_task(_do_probe(gen, probe_fp, captured_proxy))
+            active_route_probe = task
+            active_route_probe_fp = probe_fp
+            task_to_await = task
+
+            def _clear_probe(done_task: asyncio.Task[dict[str, Any]]) -> None:
+                nonlocal active_route_probe, active_route_probe_fp
+                if active_route_probe is done_task:
+                    active_route_probe = None
+                    active_route_probe_fp = None
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            task.add_done_callback(_clear_probe)
+
+        assert task_to_await is not None
+        try:
+            return await asyncio.shield(task_to_await)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="网络出口探测失败，请检查代理配置与连通性",
+            ) from exc
 
     @application.get("/api/v1/drive/cache")
     async def get_drive_cache() -> dict[str, Any]:
