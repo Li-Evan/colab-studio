@@ -853,6 +853,213 @@ esac
         )
     assert "自动回收未确认成功" not in str(exc_info.value)
     assert "HTTP 503" in str(exc_info.value)
+    assert "全球池" in str(exc_info.value)
+    assert "当前区域" not in str(exc_info.value)
+    assert "切换代理节点" not in str(exc_info.value)
+
+    # Mixed 503 + RemoteDisconnected must NOT be treated as a definite 503 rejection
+    from colab_studio.colab_cli import (
+        _friendly_assign_error,
+        _is_explicit_503_rejection,
+        read_active_colab_account_fingerprint,
+    )
+
+    mixed_err = "HTTP 503: Remote end closed connection without response"
+    assert _friendly_assign_error("L4", mixed_err) is None
+    assert _is_explicit_503_rejection(mixed_err) is False
+
+    # Active Colab account fingerprint honors COLAB_CLI_CONFIG_DIR + COLAB_ACCOUNT and refuses profile-name-only entries
+    from colab_studio.colab_cli import _compact_cli_error
+
+    cfg_dir_override = tmp_path / "custom_colab_cfg"
+    cfg_dir_override.mkdir()
+    accts_file = cfg_dir_override / "accounts.json"
+    accts_file.write_text(
+        (
+            '{"active":"a1","accounts":{'
+            '"a1":{"user_id":"111","email":"a@example.com"},'
+            '"a2":{"user_id":"222","email":"b@example.com"},'
+            '"anon_only":{"user_id":"","email":""}'
+            "}}"
+        ),
+        encoding="utf-8",
+    )
+    fp_a1 = read_active_colab_account_fingerprint(env={"COLAB_CLI_CONFIG_DIR": str(cfg_dir_override)})
+    fp_a2 = read_active_colab_account_fingerprint(
+        env={"COLAB_CLI_CONFIG_DIR": str(cfg_dir_override), "COLAB_ACCOUNT": "b@example.com"}
+    )
+    assert fp_a1 and fp_a2 and fp_a1 != fp_a2
+    assert (
+        read_active_colab_account_fingerprint(
+            env={"COLAB_CLI_CONFIG_DIR": str(cfg_dir_override), "COLAB_ACCOUNT": "anon_only"}
+        )
+        == ""
+    )
+    assert (
+        read_active_colab_account_fingerprint(
+            env={"COLAB_CLI_CONFIG_DIR": str(cfg_dir_override), "COLAB_ACCOUNT": "missing"}
+        )
+        == ""
+    )
+
+    # Trailing whitespace in COLAB_CLI_CONFIG_DIR is significant (must NOT collapse onto an adjacent dir)
+    cfg_dir_space = tmp_path / "custom_colab_cfg "
+    cfg_dir_space.mkdir()
+    (cfg_dir_space / "accounts.json").write_text(
+        '{"active":"b1","accounts":{"b1":{"user_id":"999","email":"space@example.com"}}}',
+        encoding="utf-8",
+    )
+    fp_space = read_active_colab_account_fingerprint(env={"COLAB_CLI_CONFIG_DIR": str(cfg_dir_space)})
+    assert fp_space and fp_space != fp_a1
+
+    # Verify ColabClient.sessions(pin_account=...) and ensure_session(pin_account=...) pass explicit `-a <profile>`
+    pin_log = tmp_path / "pin_env.log"
+    fake_pin_bin = tmp_path / "colab_pin_check"
+    _make_exec(
+        fake_pin_bin,
+        f"""#!/usr/bin/env bash
+PIN=""
+if [[ "$1" == "-a" ]]; then
+  PIN="$2"
+  shift 2
+fi
+echo "$1:${{PIN}}:${{COLAB_ACCOUNT:-}}" >> "{pin_log}"
+case "$1" in
+  status)
+    if [[ -f "{tmp_path}/pin_created" ]]; then
+      echo "[pin-gpu] gpu-t4-s-usw4a3-pin1 | Hardware: T4 | Shape: Standard | Variant: GPU"
+    else
+      echo "[colab] Session '$3' not found."
+    fi
+    ;;
+  sessions)
+    if [[ -f "{tmp_path}/pin_created" ]]; then
+      echo "[pin-gpu] gpu-t4-s-usw4a3-pin1 | Hardware: T4 | Shape: Standard | Variant: GPU"
+    else
+      echo "[colab] No active sessions found on server."
+    fi
+    ;;
+  new)
+    touch "{tmp_path}/pin_created"
+    echo "[colab] Created session 'pin-gpu'"
+    ;;
+esac
+""",
+    )
+    pin_client = ColabClient(cfg, colab_bin=str(fake_pin_bin))
+    pin_client.sessions(pin_account="prof-a")
+    info_pin, created_pin = pin_client.ensure_session("pin-gpu", "T4", pin_account="prof-a")
+    assert created_pin is True and info_pin.endpoint == "gpu-t4-s-usw4a3-pin1"
+    recorded_pins = pin_log.read_text(encoding="utf-8").splitlines()
+    assert "sessions:prof-a:prof-a" in recorded_pins
+    assert "new:prof-a:prof-a" in recorded_pins
+
+    # Base CLI rejecting `-a` (no colab-ext) must NOT authorize reconciliation in `/api/v1/machines`
+    fake_base_cli = tmp_path / "colab_no_ext"
+    _make_exec(
+        fake_base_cli,
+        """#!/usr/bin/env bash
+if [[ "$1" == "-a" ]]; then
+  echo "Error: No such option: -a" >&2
+  exit 2
+fi
+if [[ "$1" == "sessions" ]]; then
+  echo "[colab] No active sessions found on server."
+  exit 0
+fi
+exit 1
+""",
+    )
+    from fastapi.testclient import TestClient
+
+    from colab_studio.config import REPO_ROOT
+    from colab_studio.web import create_app
+
+    base_client = ColabClient(cfg, colab_bin=str(fake_base_cli))
+    base_client.active_colab_account_identity = lambda: ("prof-a", "acct-a")  # type: ignore[method-assign]
+    base_client.colab_account_fingerprint_for_profile = lambda p: "acct-a" if p == "prof-a" else ""  # type: ignore[method-assign]
+    models_file = tmp_path / "models.yaml"
+    models_file.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg_noext = load_settings(models_file=models_file, state_dir=tmp_path / "state_noext", output_dir=tmp_path / "out_noext")
+    app_noext = create_app(settings=cfg_noext, colab_client=base_client)
+    app_noext.state.meter.record_start("alive-a", "T4", endpoint="ep-alive-a", account_fingerprint="acct-a", now_ts=1_700_000_000.0)
+    with TestClient(app_noext) as tc:
+        r_noext = tc.get("/api/v1/machines")
+        assert r_noext.status_code == 200
+        assert r_noext.json()["available"] is True
+        assert [item["session"] for item in r_noext.json()["meter_active"]] == ["alive-a"]
+
+    # Plain Python tracebacks (even with trailing stdout) compact to the final exception line only
+    plain_tb = (
+        "命令失败（退出码 1）: colab stop -s gpu-l4\n"
+        "Traceback (most recent call last):\n"
+        '  File "/pkg/cli.py", line 42, in main\n'
+        "    boom()\n"
+        "RuntimeError: unexpected backend state\n"
+        "[colab] Creating session 'gpu-l4'..."
+    )
+    assert _compact_cli_error(plain_tb, include_retry_hint=False) == "RuntimeError: unexpected backend state"
+
+    # Rich ProxyError / RemoteDisconnected traceback during BOTH `colab new` AND compensating `stop`/`sessions`
+    # MUST stay billing-safe (`停费未确认`), compact BOTH errors, and put billing verification ahead of retry advice.
+    fake_bin_proxy = tmp_path / "colab_proxy_drop"
+    _make_exec(
+        fake_bin_proxy,
+        r"""#!/usr/bin/env bash
+case "$1" in
+  status) echo "[colab] Session '$3' not found." >&2; exit 1 ;;
+  sessions)
+    if [[ -f "${STATE_FLAG}" ]]; then
+      cat >&2 <<'EOF'
+╭───────────────────── Traceback (most recent call last) ──────────────────────╮
+│ /fake/urllib3/connectionpool.py:793 in urlopen                               │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ProxyError: Unable to connect to proxy (RemoteDisconnected)
+EOF
+      exit 1
+    fi
+    echo "[colab] No active sessions found on server."
+    ;;
+  new)
+    touch "${STATE_FLAG}"
+    cat >&2 <<'EOF'
+╭───────────────────── Traceback (most recent call last) ──────────────────────╮
+│ /fake/urllib3/connectionpool.py:793 in urlopen                               │
+│   response = self._make_request(conn, method, url)                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ProxyError: HTTPSConnectionPool(host='colab.research.google.com', port=443): Max
+retries exceeded (Caused by ProxyError('Unable to connect to proxy',
+RemoteDisconnected('Remote end closed connection without response')))
+EOF
+    exit 1
+    ;;
+  stop)
+    cat >&2 <<'EOF'
+╭───────────────────── Traceback (most recent call last) ──────────────────────╮
+│ /fake/urllib3/connectionpool.py:793 in urlopen                               │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ProxyError: Unable to connect to proxy (RemoteDisconnected)
+EOF
+    exit 1
+    ;;
+esac
+""",
+    )
+    import os as _os
+
+    _os.environ["STATE_FLAG"] = str(tmp_path / "proxy_down_flag")
+    try:
+        client_proxy = ColabClient(cfg, colab_bin=str(fake_bin_proxy))
+        with pytest.raises(ColabCLIError) as proxy_exc:
+            client_proxy.ensure_session("cws-gpu", "L4", cancel_verify_polls=2, cancel_verify_delay=0.01)
+    finally:
+        _os.environ.pop("STATE_FLAG", None)
+    proxy_msg = str(proxy_exc.value)
+    assert proxy_msg.startswith("停费未确认：请立即手动检查 `colab sessions` 并释放！")
+    assert "代理或网络连接" in proxy_msg
+    assert "请等代理稳定后重试" not in proxy_msg
+    assert "Traceback (most recent call last)" not in proxy_msg
+    assert "╭──" not in proxy_msg
 
     # Upstream ReadTimeout ("Allocation request for L4 timed out") has an UNCERTAIN server-side outcome
     # when `stop` returns not found -> MUST report `停费未确认` (NEVER claim "已核验后端未新增计费实例"!).

@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from colab_studio.config import GPU_CATALOG, Settings, ensure_loopback_no_proxy, normalize_gpu, validate_safe_identifier
 from colab_studio.locking import cancellable_file_lock, file_lock, redact_secrets
-from colab_studio.network import parse_colab_endpoint_region
+from colab_studio.network import _read_regular_file_tail, parse_colab_endpoint_region
 from colab_studio.registry import validate_pip_package_spec
 
 SESSION_LINE_RE = re.compile(
@@ -135,22 +135,100 @@ def _summarize_drive_mount_error(raw_detail: str) -> str:
     return f"Google Drive 挂载失败：{snippet or '未知错误'}"
 
 
+_NETWORK_DROP_MARKERS: tuple[str, ...] = (
+    "proxyerror",
+    "unable to connect to proxy",
+    "remotedisconnected",
+    "remote end closed connection",
+    "connectionreseterror",
+    "connection aborted",
+    "sslerror",
+    "connectionerror",
+    "brokenpipeerror",
+)
+
+
+def _has_network_drop_marker(text: str) -> bool:
+    low = _strip_ansi(text or "").lower()
+    return any(marker in low for marker in _NETWORK_DROP_MARKERS)
+
+
+def _compact_cli_error(raw_detail: str, *, include_retry_hint: bool = True) -> str:
+    """Strip bulky Rich/Python tracebacks from CLI failures and translate proxy/network drops cleanly."""
+    clean = _strip_ansi(raw_detail or "").strip()
+    if not clean:
+        return "未知错误"
+
+    low = clean.lower()
+    if _has_network_drop_marker(clean):
+        tags: list[str] = []
+        if "proxyerror" in low or "unable to connect to proxy" in low:
+            tags.append("ProxyError")
+        if "remotedisconnected" in low or "remote end closed connection" in low:
+            tags.append("RemoteDisconnected")
+        elif "connectionreseterror" in low:
+            tags.append("ConnectionResetError")
+        elif "sslerror" in low:
+            tags.append("SSLError")
+        elif "connectionerror" in low:
+            tags.append("ConnectionError")
+        elif "brokenpipeerror" in low:
+            tags.append("BrokenPipeError")
+        tag_str = f"（{' / '.join(tags)}）" if tags else ""
+        retry_suffix = "；请等代理稳定后重试。" if include_retry_hint else ""
+        return f"代理或网络连接在请求中途中断{tag_str}，通常是开卡过程中切换代理节点或代理波动导致{retry_suffix}"
+
+    # Strip Rich box-drawing traceback frame blocks (`╭─...Traceback...╰─...╯`)
+    lines = clean.splitlines()
+    last_box_end = -1
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith("╰") and "─" in line:
+            last_box_end = idx
+    if last_box_end != -1:
+        tail = [
+            ln.strip()
+            for ln in lines[last_box_end + 1 :]
+            if ln.strip() and not ln.strip().startswith("[colab] Creating session")
+        ]
+        if tail:
+            summary = " ".join(tail)
+            return summary[:360] + ("..." if len(summary) > 360 else "")
+
+    # Strip plain Python tracebacks (`Traceback (most recent call last): ...`) keeping the final exception line.
+    last_tb_idx = -1
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("Traceback (most recent call last):"):
+            last_tb_idx = idx
+    if last_tb_idx != -1:
+        for raw_ln in lines[last_tb_idx + 1 :]:
+            stripped = raw_ln.strip()
+            if not stripped:
+                continue
+            if raw_ln.startswith((" ", "\t")) or stripped.startswith('File "'):
+                continue
+            return stripped[:360] + ("..." if len(stripped) > 360 else "")
+
+    return clean
+
+
 def _friendly_assign_error(want_gpu: str, raw_detail: str) -> str | None:
     """Translate definite upstream `colab new` rejection responses (503/412/400) into Chinese guidance.
 
-    NOTE: Never translate ReadTimeout, 502 Bad Gateway, or 504 Gateway Timeout here — those leave
-    backend allocation outcome uncertain and must stay in the unconfirmed-billing path unless
+    NOTE: Never translate ReadTimeout, ProxyError/RemoteDisconnected, 502 Bad Gateway, or 504 Gateway Timeout here —
+    those leave backend allocation outcome uncertain and must stay in the unconfirmed-billing path unless
     release is explicitly confirmed!
     """
     low = _strip_ansi(raw_detail or "").lower()
-    if any(m in low for m in ("http 502", "http 504", "bad gateway", "gateway timeout")):
+    if _has_network_drop_marker(low) or any(
+        m in low for m in ("http 502", "http 504", "bad gateway", "gateway timeout")
+    ):
         return None
     if any(m in low for m in ("http 503", "service unavailable", "capacity for this runtime")):
         if want_gpu == "CPU":
-            return "Colab 当前区域 CPU 运行时暂时不可用（后端返回 HTTP 503，已核验未新增计费实例），请稍后重试。"
-        alt = "建议先改选 T4（通常可秒开），或稍后再试 / 切换代理节点。" if want_gpu != "T4" else "请稍后再试或切换代理节点。"
+            return "Colab 全球池 CPU 运行时暂时不可用（后端返回 HTTP 503，已核验未新增计费实例），请稍后重试。"
+        alt = "建议先改选 T4（通常可秒开），或错峰稍后再试。" if want_gpu != "T4" else "请稍后再试。"
         return (
-            f"Colab 当前区域申请 {want_gpu} 失败（后端返回 HTTP 503，可能是该档位暂时缺卡或服务繁忙，"
+            f"Colab 全球池当前申请 {want_gpu} 失败（后端返回 HTTP 503，通常是该档位暂时缺卡或高峰排队，"
             f"已核验未开出计费实例）。{alt}"
         )
     if any(m in low for m in ("too many active sessions", "precondition failed", "allocation refused")):
@@ -164,9 +242,9 @@ def _friendly_assign_error(want_gpu: str, raw_detail: str) -> str | None:
 
 
 def _is_explicit_503_rejection(raw_detail: str) -> bool:
-    """Return True ONLY when a single `colab new` attempt explicitly returned HTTP 503 without timeout/502/504/retry."""
+    """Return True ONLY when a single `colab new` attempt explicitly returned HTTP 503 without timeout/502/504/network drop/retry."""
     low = _strip_ansi(raw_detail or "").lower()
-    if any(
+    if _has_network_drop_marker(low) or any(
         m in low
         for m in (
             "http 502",
@@ -357,6 +435,107 @@ def parse_drive_show_authorized(returncode: int, output: str) -> bool:
     return "drive" in low or "refresh_token" in low
 
 
+_SAFE_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
+
+
+def _pin_account_args(pin_account: str) -> list[str]:
+    clean = (pin_account or "").strip()
+    if not clean:
+        return []
+    if not _SAFE_ACCOUNT_RE.match(clean):
+        raise ValueError(f"非法账号名 '{pin_account}'")
+    return ["-a", clean]
+
+
+def is_unsupported_account_flag_error(text: str) -> bool:
+    low = _strip_ansi(text or "").lower()
+    return any(
+        marker in low
+        for marker in (
+            "no such option: -a",
+            "no such option: --account",
+            "unrecognized arguments: -a",
+            "unknown option: -a",
+            "unknown option '-a'",
+        )
+    )
+
+
+def _colab_cli_config_dir(env: dict[str, str] | None = None) -> Path:
+    effective_env = os.environ if env is None else env
+    # Match `colab-ext` `config_dir()` verbatim (do NOT strip significant trailing whitespace in paths).
+    base = effective_env.get("COLAB_CLI_CONFIG_DIR") or "~/.config/colab-cli"
+    return Path(os.path.abspath(os.path.expanduser(base)))
+
+
+def read_active_colab_account_identity(
+    accounts_path: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[str, str]:
+    """Read `(profile_name, fingerprint)` of the active Colab compute account from `<COLAB_CLI_CONFIG_DIR>/accounts.json`."""
+    effective_env = os.environ if env is None else env
+    path = accounts_path or (_colab_cli_config_dir(effective_env) / "accounts.json")
+    raw_bytes = _read_regular_file_tail(path, max_bytes=256 * 1024)
+    if not raw_bytes:
+        return "", ""
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+    except ValueError:
+        return "", ""
+    if not isinstance(parsed, dict):
+        return "", ""
+    accounts = parsed.get("accounts")
+    if not isinstance(accounts, dict) or not accounts:
+        return "", ""
+
+    requested = str(effective_env.get("COLAB_ACCOUNT") or "").strip()
+    chosen_key = ""
+    chosen_entry: dict[str, Any] | None = None
+
+    if requested:
+        if isinstance(accounts.get(requested), dict):
+            chosen_key = requested
+            chosen_entry = accounts[requested]
+        else:
+            req_low = requested.lower()
+            for key, entry in accounts.items():
+                if isinstance(entry, dict) and str(entry.get("email") or "").strip().lower() == req_low:
+                    chosen_key = str(key)
+                    chosen_entry = entry
+                    break
+        if chosen_entry is None:
+            return "", ""
+    else:
+        active_key = str(parsed.get("active") or "").strip()
+        if active_key and isinstance(accounts.get(active_key), dict):
+            chosen_key = active_key
+            chosen_entry = accounts[active_key]
+        else:
+            return "", ""
+
+    uid = str(chosen_entry.get("user_id") or "").strip()
+    email = str(chosen_entry.get("email") or "").strip().lower()
+    if uid:
+        identity = f"uid:{uid}"
+    elif email:
+        identity = f"email:{email}"
+    else:
+        # Never authorize pruning from a reusable local profile name like "default" alone.
+        return "", ""
+    return chosen_key, hashlib.sha256(f"colab:{identity}".encode()).hexdigest()[:16]
+
+
+def read_active_colab_account_fingerprint(
+    accounts_path: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Read active Colab compute account fingerprint from `<COLAB_CLI_CONFIG_DIR>/accounts.json` (read-only, symlink-safe)."""
+    _, fp = read_active_colab_account_identity(accounts_path=accounts_path, env=env)
+    return fp
+
+
 def parse_drive_account_fingerprint(output: str) -> str:
     """Derive a privacy-safe 16-char hash from `colab drive show` output to isolate caches across accounts."""
     text = (output or "").strip()
@@ -465,6 +644,7 @@ class ColabClient:
         check: bool = True,
         cancel_event: threading.Event | None = None,
         env_defaults: dict[str, str] | None = None,
+        env_overrides: dict[str, str] | None = None,
         on_line: Callable[[str], None] | None = None,
         heartbeat_sec: float | None = None,
         on_heartbeat: Callable[[float], None] | None = None,
@@ -477,6 +657,9 @@ class ColabClient:
         if env_defaults:
             for key, val in env_defaults.items():
                 run_env.setdefault(key, val)
+        if env_overrides:
+            for key, val in env_overrides.items():
+                run_env[key] = val
         if on_line is not None:
             run_env.setdefault("PYTHONUNBUFFERED", "1")
 
@@ -930,6 +1113,21 @@ class ColabClient:
         self._drive_fp_cache = None
         return {"authorized": True, "detail": drive_out}
 
+    def active_colab_account_identity(self) -> tuple[str, str]:
+        """Return `(profile_name, fingerprint)` of the active Colab compute account, or `('', '')` if unknown."""
+        return read_active_colab_account_identity()
+
+    def colab_account_fingerprint_for_profile(self, profile: str) -> str:
+        """Resolve the current fingerprint of a specific pinned profile name, or '' if missing/unidentified."""
+        clean = (profile or "").strip()
+        if not clean:
+            return ""
+        return read_active_colab_account_fingerprint(env={**os.environ, "COLAB_ACCOUNT": clean})
+
+    def active_colab_account_fingerprint(self) -> str:
+        """Return a privacy-safe 16-char fingerprint of the active Colab compute account, or '' if unknown."""
+        return read_active_colab_account_fingerprint()
+
     def drive_account_fingerprint(self, *, force_refresh: bool = False) -> str:
         """Return a privacy-safe hash identifying the currently authorized Google Drive account, or '' if unauthorized."""
         now = time.monotonic()
@@ -983,13 +1181,17 @@ class ColabClient:
         proc = self._run(["usage"], timeout=30)
         return parse_usage_output((proc.stdout or "") + "\n" + (proc.stderr or ""))
 
-    def sessions(self) -> list[SessionInfo]:
-        proc = self._run(["sessions"], timeout=30)
+    def sessions(self, *, pin_account: str = "") -> list[SessionInfo]:
+        pin_args = _pin_account_args(pin_account)
+        overrides = {"COLAB_ACCOUNT": pin_account.strip()} if pin_args else None
+        proc = self._run([*pin_args, "sessions"], timeout=30, env_overrides=overrides)
         return parse_sessions_output((proc.stdout or "") + "\n" + (proc.stderr or ""))
 
-    def inspect_session(self, session: str) -> SessionInfo:
+    def inspect_session(self, session: str, *, pin_account: str = "") -> SessionInfo:
         clean_session = validate_safe_identifier(session, "会话名称")
-        proc = self._run(["status", "-s", clean_session], timeout=30, check=False)
+        pin_args = _pin_account_args(pin_account)
+        overrides = {"COLAB_ACCOUNT": pin_account.strip()} if pin_args else None
+        proc = self._run([*pin_args, "status", "-s", clean_session], timeout=30, check=False, env_overrides=overrides)
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if f"Session '{clean_session}' not found." in combined:
             return SessionInfo(name=clean_session, exists=False)
@@ -1019,6 +1221,7 @@ class ColabClient:
         cancel_verify_polls: int = 3,
         cancel_verify_delay: float = 1.5,
         assign_retry_delay: float = 5.0,
+        pin_account: str = "",
         log: Callable[[str], None] | None = None,
     ) -> tuple[SessionInfo, bool]:
         """Ensure session exists with exact target hardware; acquires caller lease under the session lock
@@ -1062,16 +1265,31 @@ class ColabClient:
                     raise ColabCLIError(
                         f"要复用的机器 '{clean_session}' 已不存在，已中止操作，未开启新机器。"
                     )
+                pin_args = _pin_account_args(pin_account)
+                pin_overrides = {"COLAB_ACCOUNT": pin_account.strip()} if pin_args else None
+
+                def _list_sessions() -> list[SessionInfo]:
+                    return self.sessions(pin_account=pin_account) if pin_args else self.sessions()
+
+                def _inspect_created() -> SessionInfo:
+                    return (
+                        self.inspect_session(clean_session, pin_account=pin_account)
+                        if pin_args
+                        else self.inspect_session(clean_session)
+                    )
+
                 before_endpoints: set[str] | None = None
                 try:
-                    before_endpoints = {s.endpoint for s in self.sessions() if s.endpoint}
-                except ColabCLIError:
+                    before_endpoints = {s.endpoint for s in _list_sessions() if s.endpoint}
+                except ColabCLIError as snap_exc:
+                    if pin_args and is_unsupported_account_flag_error(str(snap_exc)):
+                        raise
                     before_endpoints = None
 
                 if cancel_event is not None and cancel_event.is_set():
                     raise TaskCancelledError("已取消启动机器")
 
-                args = ["new", "-s", clean_session]
+                args = [*pin_args, "new", "-s", clean_session]
                 if want_gpu != "CPU":
                     args.extend(["--gpu", want_gpu])
 
@@ -1134,6 +1352,7 @@ class ColabClient:
                         timeout=outer_timeout,
                         cancel_event=cancel_event,
                         env_defaults=env_defaults,
+                        env_overrides=pin_overrides,
                         on_line=_on_new_line if log is not None else None,
                         heartbeat_sec=12.0 if log is not None else None,
                         on_heartbeat=(
@@ -1171,7 +1390,7 @@ class ColabClient:
                                     raise TaskCancelledError("已取消启动机器") from attempt_exc
                                 continue
                             raise
-                    after = self.inspect_session(clean_session)
+                    after = _inspect_created()
                     if after.endpoint:
                         created_endpoint = after.endpoint
                     if not after.exists or not after.endpoint:
@@ -1180,7 +1399,7 @@ class ColabClient:
                         )
                     # Cross-check server-authoritative `colab sessions` by endpoint BEFORE acquiring any lease!
                     # (`colab status` reads locally saved request fields, whereas `colab sessions` reflects live server assignment.)
-                    server_sessions = self.sessions()
+                    server_sessions = _list_sessions()
                     server_match = next((s for s in server_sessions if s.endpoint == after.endpoint), None)
                     if server_match is None:
                         raise ColabCLIError(
@@ -1217,7 +1436,9 @@ class ColabClient:
                     explicit_release_confirmed = False
                     cleanup_issue = ""
                     try:
-                        stop_proc = self._run(["stop", "-s", clean_session], timeout=60, check=False)
+                        stop_proc = self._run(
+                            [*pin_args, "stop", "-s", clean_session], timeout=60, check=False, env_overrides=pin_overrides
+                        )
                         stop_detail = redact_secrets(
                             ((stop_proc.stdout or "") + "\n" + (stop_proc.stderr or "")).strip(),
                             self._secrets(),
@@ -1229,11 +1450,13 @@ class ColabClient:
                         # google-colab-cli 0.8.0 exits 0 even when printing "Session '<name>' not found." on stdout!
                         explicit_release_confirmed = stop_proc.returncode == 0 and not stop_not_found
                         if stop_proc.returncode != 0 and not stop_not_found:
-                            cleanup_issue = f"补偿停机命令失败（退出码 {stop_proc.returncode}）：{stop_detail}"
+                            compact_stop = _compact_cli_error(stop_detail, include_retry_hint=False)
+                            cleanup_issue = f"补偿停机命令失败（退出码 {stop_proc.returncode}）：{compact_stop}"
                     except ColabCLIError as stop_exc:
-                        cleanup_issue = f"补偿停机命令异常：{stop_exc}"
+                        compact_stop_exc = _compact_cli_error(str(stop_exc), include_retry_hint=False)
+                        cleanup_issue = f"补偿停机命令异常：{compact_stop_exc}"
                         try:
-                            rem_after_err = self.sessions()
+                            rem_after_err = _list_sessions()
                             rem_err_eps = {s.endpoint for s in rem_after_err if s.endpoint}
                             if created_endpoint and created_endpoint in rem_err_eps:
                                 cleanup_issue += f"；且原实例 endpoint ({created_endpoint}) 仍在活跃列表中"
@@ -1247,12 +1470,13 @@ class ColabClient:
                                 if new_eps:
                                     cleanup_issue += f"；且检测到新增活跃实例 ({', '.join(new_eps)})"
                         except ColabCLIError as verify_exc:
-                            cleanup_issue += f"；且无法核验 `colab sessions`（{verify_exc}）"
+                            compact_verify = _compact_cli_error(str(verify_exc), include_retry_hint=False)
+                            cleanup_issue += f"；且无法核验 `colab sessions`（{compact_verify}）"
                     if not cleanup_issue:
                         polls = max(1, cancel_verify_polls) if (not created_endpoint and stop_not_found) else 1
                         try:
                             for attempt in range(polls):
-                                rem = self.sessions()
+                                rem = _list_sessions()
                                 rem_eps = {s.endpoint for s in rem if s.endpoint}
                                 if created_endpoint and created_endpoint in rem_eps:
                                     cleanup_issue = (
@@ -1263,9 +1487,15 @@ class ColabClient:
                                 if any(s.name == clean_session for s in rem):
                                     # Delayed session registration appeared after initial `stop`: try one more stop!
                                     try:
-                                        retry_stop = self._run(["stop", "-s", clean_session], timeout=60, check=False)
+                                        retry_stop = self._run(
+                                            [*pin_args, "stop", "-s", clean_session],
+                                            timeout=60,
+                                            check=False,
+                                            env_overrides=pin_overrides,
+                                        )
                                     except ColabCLIError as retry_exc:
-                                        cleanup_issue = f"延迟复查再次停机异常：{retry_exc}"
+                                        compact_retry = _compact_cli_error(str(retry_exc), include_retry_hint=False)
+                                        cleanup_issue = f"延迟复查再次停机异常：{compact_retry}"
                                         break
                                     retry_detail = redact_secrets(
                                         ((retry_stop.stdout or "") + "\n" + (retry_stop.stderr or "")).strip(),
@@ -1275,7 +1505,7 @@ class ColabClient:
                                         f"session '{clean_session}' not found" in retry_detail.lower()
                                         or "not found" in retry_detail.lower()
                                     )
-                                    rem_after = self.sessions()
+                                    rem_after = _list_sessions()
                                     if (retry_stop.returncode != 0 and not retry_not_found) or any(
                                         s.name == clean_session for s in rem_after
                                     ):
@@ -1305,7 +1535,8 @@ class ColabClient:
                                 if attempt + 1 < polls and cancel_verify_delay > 0:
                                     time.sleep(cancel_verify_delay)
                         except ColabCLIError as verify_exc:
-                            cleanup_issue = f"补偿停机后无法通过 `colab sessions` 核验释放：{verify_exc}"
+                            compact_verify = _compact_cli_error(str(verify_exc), include_retry_hint=False)
+                            cleanup_issue = f"补偿停机后无法通过 `colab sessions` 核验释放：{compact_verify}"
                     err_text = str(exc)
                     err_low = err_text.lower()
                     # Outcome is UNCERTAIN whenever:
@@ -1313,7 +1544,7 @@ class ColabClient:
                     # - upstream internal retries were enabled (`eff_retries > 0`), because any earlier attempt
                     #   could have timed out before the final 412/500/503/504 without surfacing on stderr;
                     # - local cancel/timeout (excluding cancel during clean 503 backoff), upstream ReadTimeout,
-                    #   gateway 502/504, or `retrying` text appeared!
+                    #   gateway 502/504, network/proxy drop, or `retrying` text appeared!
                     uncertain_outcome = (
                         new_succeeded
                         or eff_retries > 0
@@ -1325,6 +1556,7 @@ class ColabClient:
                         or "http 504" in err_low
                         or "bad gateway" in err_low
                         or "gateway timeout" in err_low
+                        or _has_network_drop_marker(err_low)
                         or "retrying" in err_low
                     )
                     if (
@@ -1337,7 +1569,7 @@ class ColabClient:
                         reason_prefix = (
                             "新建命令已返回成功但后续状态查询失败"
                             if new_succeeded
-                            else "开卡请求被中途打断、超时或存在重试/网关不确定结果"
+                            else "开卡请求被中途打断、超时或存在重试/网络代理不确定结果"
                         )
                         cleanup_issue = (
                             f"{reason_prefix}，未取得实例 endpoint 且停机返回会话不存在"
@@ -1345,21 +1577,25 @@ class ColabClient:
                         )
                     if cleanup_issue:
                         ep_hint = f" (endpoint={created_endpoint})" if created_endpoint else ""
+                        billing_err = _compact_cli_error(err_text, include_retry_hint=False)
                         raise ColabCLIError(
-                            f"停费未确认：新建会话 '{clean_session}'{ep_hint} 过程失败（{exc}），"
-                            f"且自动回收未确认成功（{cleanup_issue}），该实例可能仍在计费，"
-                            "请立即手动检查 `colab sessions` 并释放！"
+                            f"停费未确认：请立即手动检查 `colab sessions` 并释放！"
+                            f"新建会话 '{clean_session}'{ep_hint} 过程失败（{billing_err}），"
+                            f"且自动回收未确认成功（{cleanup_issue}），该实例可能仍在计费。"
                         ) from exc
+                    short_err = _compact_cli_error(err_text)
                     if not new_succeeded and not isinstance(exc, TaskCancelledError):
                         friendly = _friendly_assign_error(want_gpu, err_text)
                         if friendly:
                             raise ColabCLIError(friendly) from exc
                     if not new_succeeded and want_gpu != "CPU" and ("超时" in err_text or "timed out" in err_low):
                         raise ColabCLIError(
-                            f"{exc}\n"
-                            f"（已确认回收该实例，未残留计费。提示：Colab 当前代理区域对 {want_gpu} 显卡可能暂时缺卡或响应超时，"
-                            "建议先改选 T4 或切换代理节点后再试。）"
+                            f"{short_err}\n"
+                            f"（已确认回收该实例，未残留计费。提示：Colab 全球池当前对 {want_gpu} 显卡可能暂时缺卡或响应超时，"
+                            "建议先改选 T4 或错峰稍后再试。）"
                         ) from exc
+                    if short_err != err_text and not isinstance(exc, TaskCancelledError):
+                        raise ColabCLIError(short_err) from exc
                     raise
 
             if expected_endpoint and info.endpoint != expected_endpoint:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import time
 from collections.abc import Callable
@@ -17,7 +18,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from colab_studio.colab_cli import VALID_ENDPOINT_RE, ColabClient, ColabCLIError
+from colab_studio.colab_cli import (
+    VALID_ENDPOINT_RE,
+    ColabClient,
+    ColabCLIError,
+    is_unsupported_account_flag_error,
+)
 from colab_studio.config import GPU_CATALOG, GPU_ORDER, Settings, load_settings, validate_safe_identifier
 from colab_studio.drive_cache import match_cached_model_entry
 from colab_studio.inference import (
@@ -245,7 +251,10 @@ def create_app(
 
     @application.get("/")
     async def index() -> FileResponse:
-        return FileResponse(cfg.static_dir / "index.html")
+        return FileResponse(
+            cfg.static_dir / "index.html",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     # ── Legacy & Core Inference Endpoints (100% backward compatible) ──
 
@@ -301,7 +310,7 @@ def create_app(
         current_fp = fingerprint_proxy_url(captured_proxy)
         if not refresh and route_cache_payload is not None and route_cache_fp == current_fp:
             cached_payload = route_cache_payload
-            ttl = 60.0 if cached_payload.get("ok") else 5.0
+            ttl = 10.0 if cached_payload.get("ok") else 5.0
             if (now - route_cache_ts) < ttl:
                 if route_detector is None:
                     fresh_allocs = await asyncio.to_thread(parse_recent_colab_allocations, limit=8)
@@ -423,8 +432,31 @@ def create_app(
 
     @application.get("/api/v1/machines")
     async def list_machines() -> dict[str, Any]:
+        id_fn = getattr(client_cli, "active_colab_account_identity", None)
+        profile_fp_fn = getattr(client_cli, "colab_account_fingerprint_for_profile", None)
+        pinned_profile = ""
+        pinned_fp = ""
+        if callable(id_fn) and callable(profile_fp_fn):
+            res = await asyncio.to_thread(id_fn)
+            if isinstance(res, tuple) and len(res) == 2:
+                pinned_profile = str(res[0] or "").strip()
+                pinned_fp = str(res[1] or "").strip()
+
+        sessions_accepts_pin = "pin_account" in inspect.signature(client_cli.sessions).parameters
+        can_pin = bool(pinned_profile and pinned_fp and sessions_accepts_pin)
+        pinned_succeeded = False
         try:
-            sessions = await asyncio.to_thread(client_cli.sessions)
+            if can_pin:
+                try:
+                    sessions = await asyncio.to_thread(client_cli.sessions, pin_account=pinned_profile)
+                    pinned_succeeded = True
+                except ColabCLIError as pin_exc:
+                    if not is_unsupported_account_flag_error(str(pin_exc)):
+                        raise
+                    # Base CLI without `colab-ext` rejected `-a`: still list machines, but DO NOT reconcile!
+                    sessions = await asyncio.to_thread(client_cli.sessions)
+            else:
+                sessions = await asyncio.to_thread(client_cli.sessions)
         except ColabCLIError as exc:
             return {
                 "available": False,
@@ -433,6 +465,28 @@ def create_app(
                 "meter_active": meter.active_sessions(),
                 "tunnel": tunnel_mgr.status(),
             }
+        # Reconcile stale zombie meter records ONLY when `sessions()` succeeded with explicit `-a <profile>`,
+        # the pinned profile still maps to the exact same Google account identity, and no unnamed lifecycle task runs.
+        running_tasks = [t for t in tasks.list() if t.get("status") == "running"]
+        lifecycle_kinds = {"machine_up", "machine_stop", "model_deploy", "model_download", "train_start", "cache_scan"}
+        has_unnamed_lifecycle = any(
+            t.get("kind") in lifecycle_kinds and not (t.get("meta") or {}).get("session")
+            for t in running_tasks
+        )
+        if pinned_succeeded and not has_unnamed_lifecycle:
+            verified_fp = str(await asyncio.to_thread(profile_fp_fn, pinned_profile) or "").strip()
+            if verified_fp == pinned_fp:
+                protected = {
+                    str((t.get("meta") or {}).get("session")).strip()
+                    for t in running_tasks
+                    if (t.get("meta") or {}).get("session")
+                }
+                await asyncio.to_thread(
+                    meter.reconcile_live_sessions,
+                    sessions,
+                    current_account_fingerprint=pinned_fp,
+                    protected_sessions=protected,
+                )
         return {
             "available": True,
             "sessions": [s.to_dict() for s in sessions],

@@ -379,8 +379,9 @@ def _hardware_from_fields(accelerator: Any, variant: Any) -> str:
 
 
 def parse_recent_colab_allocations(log_path: Path | None = None, *, limit: int = 8) -> list[dict[str, str]]:
-    """Read tail of `~/.config/colab-cli/colab.log` (read-only) to extract recent real GCP region allocations."""
-    path = log_path or (Path.home() / ".config" / "colab-cli" / "colab.log")
+    """Read tail of `<COLAB_CLI_CONFIG_DIR>/colab.log` (read-only) to extract recent real GCP region allocations."""
+    base_dir = Path(os.path.abspath(os.path.expanduser(os.environ.get("COLAB_CLI_CONFIG_DIR") or "~/.config/colab-cli")))
+    path = log_path or (base_dir / "colab.log")
     raw_bytes = _read_regular_file_tail(path, max_bytes=_MAX_LOG_TAIL_BYTES)
     if not raw_bytes:
         return []
@@ -476,7 +477,6 @@ def parse_recent_colab_allocations(log_path: Path | None = None, *, limit: int =
 
 
 _PROBE_HEADERS = {
-    "Accept-Language": "en-US,en;q=0.9",
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 }
 
@@ -614,6 +614,7 @@ def detect_google_proxy_route(
         "probe_error": probe_error,
         "scheduling_mode": "global_gcp_pool",
         "scheduling_summary": "Colab 为全球 GCP 共享池跨区调度（不锁代理国家）；换代理只影响连接延迟，开卡后卡片会显示实际落地机房。",
+        "auto_refresh_sec": 15,
         "recent_regions": recent_regions[:5],
         "recent_allocations": recent_allocs,
         "env_proxy_set": bool(

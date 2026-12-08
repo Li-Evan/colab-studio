@@ -9,13 +9,20 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from colab_studio.colab_cli import ColabClient, ColabCLIError, TaskCancelledError, is_effective_cpu_session
+from colab_studio.colab_cli import (
+    ColabClient,
+    ColabCLIError,
+    TaskCancelledError,
+    is_effective_cpu_session,
+    is_unsupported_account_flag_error,
+)
 from colab_studio.config import GPU_CATALOG, Settings, normalize_gpu, validate_safe_identifier
 from colab_studio.drive_cache import (
     DriveCacheStore,
@@ -651,6 +658,30 @@ class WorkstationManager:
     def drive_scope_root(self) -> str:
         return f"MyDrive/{self.settings.drive_root_name}"
 
+    def current_colab_account_identity(self) -> tuple[str, str]:
+        fn = getattr(self.client, "active_colab_account_identity", None)
+        if not callable(fn):
+            return "", ""
+        res = fn()
+        if isinstance(res, tuple) and len(res) == 2:
+            return str(res[0] or "").strip(), str(res[1] or "").strip()
+        return "", ""
+
+    def colab_account_fingerprint_for_profile(self, profile: str) -> str:
+        fn = getattr(self.client, "colab_account_fingerprint_for_profile", None)
+        if not callable(fn):
+            return ""
+        return str(fn(profile) or "").strip()
+
+    def current_colab_account_fingerprint(self) -> str:
+        _, fp = self.current_colab_account_identity()
+        if fp:
+            return fp
+        fn = getattr(self.client, "active_colab_account_fingerprint", None)
+        if not callable(fn):
+            return ""
+        return str(fn() or "").strip()
+
     def current_drive_account_fingerprint(self, *, force_refresh: bool = False) -> str | None:
         fn = getattr(self.client, "drive_account_fingerprint", None)
         if not callable(fn):
@@ -875,6 +906,7 @@ class WorkstationManager:
         cancel_event: threading.Event | None = None,
         reuse_only: bool = False,
         expected_endpoint: str = "",
+        pin_account: str = "",
         log: LogFn | None = None,
     ) -> tuple[Any, bool, bool]:
         """Call `ensure_session` acquiring `lease_id` atomically inside `session_<name>.lock` whenever supported."""
@@ -893,6 +925,8 @@ class WorkstationManager:
             extra_kwargs["reuse_only"] = True
         if expected_endpoint and _accepts_kwarg(self.client.ensure_session, "expected_endpoint"):
             extra_kwargs["expected_endpoint"] = expected_endpoint
+        if pin_account and _accepts_kwarg(self.client.ensure_session, "pin_account"):
+            extra_kwargs["pin_account"] = pin_account
         if log is not None and _accepts_kwarg(self.client.ensure_session, "log"):
             extra_kwargs["log"] = log
 
@@ -1010,27 +1044,58 @@ class WorkstationManager:
 
         own_temp_lease = lease_id is None
         effective_lease_id = lease_id or f"up_{uuid.uuid4().hex[:8]}"
-
-        info, created, lease_acquired = self._ensure_session_with_lease(
-            clean_session,
-            norm_gpu,
-            lease_id=effective_lease_id,
-            cancel_event=cancel_event,
-            reuse_only=reuse_only,
-            expected_endpoint=expected_endpoint,
-            log=log,
+        pinned_profile, pinned_fp = self.current_colab_account_identity()
+        can_pin_account = bool(
+            pinned_profile
+            and pinned_fp
+            and _accepts_kwarg(self.client.ensure_session, "pin_account")
+            and callable(getattr(self.client, "colab_account_fingerprint_for_profile", None))
         )
+
+        try:
+            info, created, lease_acquired = self._ensure_session_with_lease(
+                clean_session,
+                norm_gpu,
+                lease_id=effective_lease_id,
+                cancel_event=cancel_event,
+                reuse_only=reuse_only,
+                expected_endpoint=expected_endpoint,
+                pin_account=pinned_profile if can_pin_account else "",
+                log=log,
+            )
+        except ColabCLIError as exc:
+            if can_pin_account and is_unsupported_account_flag_error(str(exc)):
+                # Base `google-colab-cli` without `colab-ext` rejected `-a`: fall back unpinned with empty owner.
+                can_pin_account = False
+                info, created, lease_acquired = self._ensure_session_with_lease(
+                    clean_session,
+                    norm_gpu,
+                    lease_id=effective_lease_id,
+                    cancel_event=cancel_event,
+                    reuse_only=reuse_only,
+                    expected_endpoint=expected_endpoint,
+                    pin_account="",
+                    log=log,
+                )
+            else:
+                raise
         # Protect EVERY step after allocation (including cancel checks, meter recording, and temp lease release!)
         # so nothing can leak a newly allocated GPU before delivery.
         temp_lease_released = False
         try:
             self._check_cancelled(cancel_event, "已取消启动机器，正在回收新建实例")
+            # Only attribute an owner fingerprint when allocation was pinned via `COLAB_ACCOUNT` AND the
+            # pinned profile still resolves to the exact same user identity (immune to A -> B -> A active flips).
+            acct_fp = ""
+            if created and can_pin_account and self.colab_account_fingerprint_for_profile(pinned_profile) == pinned_fp:
+                acct_fp = pinned_fp
             meter_entry = self.meter.record_start(
                 clean_session,
                 norm_gpu,
                 endpoint=info.endpoint,
                 start_balance_ccu=start_balance,
                 note=note or ("新建实例" if created else "复用实例"),
+                account_fingerprint=acct_fp,
             )
             self._emit(
                 log,
@@ -1102,48 +1167,67 @@ class WorkstationManager:
         clean_session = validate_safe_identifier(session, "会话名称")
         self._emit(log, f"[1/3] 检查本地隧道、保活与会话 '{clean_session}' 状态...")
 
-        tracked = self.meter.get_entry(clean_session)
-        expected_endpoint = only_if_endpoint or (str(tracked.get("endpoint", "")) if tracked else "")
+        stop_lock_path = self.settings.state_dir / "locks" / f"stop_{clean_session}.lock"
+        with ExitStack() as lock_stack:
+            try:
+                # Hold `stop_<session>.lock` across stop + tunnel teardown + meter settlement so
+                # concurrent `/api/v1/machines` reconciliation never prunes the meter entry before `settle_stop()`.
+                lock_stack.enter_context(file_lock(stop_lock_path))
+            except OSError as exc:
+                if not only_if_endpoint:
+                    raise
+                self._emit(log, f"    ⚠️ 获取本地停机锁警告（仍继续释放 GPU）：{exc}")
 
-        pre_stop_check: Callable[[Any], bool] | None = None
-        if release_lease_id:
-            def _check_and_release(info: Any) -> bool:
-                ep = str(getattr(info, "endpoint", "") or expected_endpoint)
-                _, should_stop = self.leases.release_for_rollback(
-                    ep, release_lease_id, request_reclaim=request_reclaim
+            tracked = self.meter.get_entry(clean_session)
+            expected_endpoint = only_if_endpoint or (str(tracked.get("endpoint", "")) if tracked else "")
+
+            pre_stop_check: Callable[[Any], bool] | None = None
+            if release_lease_id:
+                def _check_and_release(info: Any) -> bool:
+                    ep = str(getattr(info, "endpoint", "") or expected_endpoint)
+                    _, should_stop = self.leases.release_for_rollback(
+                        ep, release_lease_id, request_reclaim=request_reclaim
+                    )
+                    return should_stop
+
+                pre_stop_check = _check_and_release
+
+            self._emit(log, f"[2/3] 停止并核验释放 Colab 实例 '{clean_session}'...")
+            if pre_stop_check is not None and _accepts_kwarg(self.client.stop_session, "pre_stop_check"):
+                stop_res = self.client.stop_session(
+                    clean_session,
+                    expected_endpoint=expected_endpoint,
+                    only_if_endpoint=only_if_endpoint,
+                    pre_stop_check=pre_stop_check,
+                    verify_retries=verify_retries,
+                    verify_delay=verify_delay,
                 )
-                return should_stop
-
-            pre_stop_check = _check_and_release
-
-        self._emit(log, f"[2/3] 停止并核验释放 Colab 实例 '{clean_session}'...")
-        if pre_stop_check is not None and _accepts_kwarg(self.client.stop_session, "pre_stop_check"):
-            stop_res = self.client.stop_session(
-                clean_session,
-                expected_endpoint=expected_endpoint,
-                only_if_endpoint=only_if_endpoint,
-                pre_stop_check=pre_stop_check,
-                verify_retries=verify_retries,
-                verify_delay=verify_delay,
-            )
-        else:
-            if pre_stop_check is not None:
-                _, should_stop = self.leases.release_for_rollback(
-                    expected_endpoint, release_lease_id, request_reclaim=request_reclaim
-                )
-                if not should_stop:
-                    stop_res = {
-                        "session": clean_session,
-                        "already_stopped": False,
-                        "skipped_endpoint_mismatch": False,
-                        "skipped_active_leases": True,
-                        "endpoint": expected_endpoint,
-                        "endpoint_verified_gone": False,
-                        "hardware": "",
-                        "remaining_sessions": [],
-                        "usage": None,
-                        "usage_query_status": "skipped",
-                    }
+            else:
+                if pre_stop_check is not None:
+                    _, should_stop = self.leases.release_for_rollback(
+                        expected_endpoint, release_lease_id, request_reclaim=request_reclaim
+                    )
+                    if not should_stop:
+                        stop_res = {
+                            "session": clean_session,
+                            "already_stopped": False,
+                            "skipped_endpoint_mismatch": False,
+                            "skipped_active_leases": True,
+                            "endpoint": expected_endpoint,
+                            "endpoint_verified_gone": False,
+                            "hardware": "",
+                            "remaining_sessions": [],
+                            "usage": None,
+                            "usage_query_status": "skipped",
+                        }
+                    else:
+                        stop_res = self.client.stop_session(
+                            clean_session,
+                            expected_endpoint=expected_endpoint,
+                            only_if_endpoint=only_if_endpoint,
+                            verify_retries=verify_retries,
+                            verify_delay=verify_delay,
+                        )
                 else:
                     stop_res = self.client.stop_session(
                         clean_session,
@@ -1152,81 +1236,73 @@ class WorkstationManager:
                         verify_retries=verify_retries,
                         verify_delay=verify_delay,
                     )
-            else:
-                stop_res = self.client.stop_session(
-                    clean_session,
-                    expected_endpoint=expected_endpoint,
-                    only_if_endpoint=only_if_endpoint,
-                    verify_retries=verify_retries,
-                    verify_delay=verify_delay,
+
+            if stop_res.get("skipped_endpoint_mismatch"):
+                if release_lease_id and expected_endpoint:
+                    self.leases.release_for_rollback(expected_endpoint, release_lease_id, request_reclaim=False)
+                self._emit(
+                    log,
+                    f"    会话 '{clean_session}' 当前已指向新实例 {stop_res.get('current_endpoint')}，跳过对旧实例 {only_if_endpoint} 的停机。",
                 )
+                return {"stop": stop_res, "billing": None}
 
-        if stop_res.get("skipped_endpoint_mismatch"):
-            if release_lease_id and expected_endpoint:
-                self.leases.release_for_rollback(expected_endpoint, release_lease_id, request_reclaim=False)
-            self._emit(
-                log,
-                f"    会话 '{clean_session}' 当前已指向新实例 {stop_res.get('current_endpoint')}，跳过对旧实例 {only_if_endpoint} 的停机。",
-            )
-            return {"stop": stop_res, "billing": None}
+            if stop_res.get("skipped_active_leases"):
+                self._emit(
+                    log,
+                    f"⚠️ 实例 '{clean_session}' ({stop_res.get('endpoint') or expected_endpoint}) 仍有其他并发或运行中的任务租约（或非回收方），本次保留实例。",
+                )
+                return {"stop": stop_res, "billing": None}
 
-        if stop_res.get("skipped_active_leases"):
-            self._emit(
-                log,
-                f"⚠️ 实例 '{clean_session}' ({stop_res.get('endpoint') or expected_endpoint}) 仍有其他并发或运行中的任务租约（或非回收方），本次保留实例。",
-            )
-            return {"stop": stop_res, "billing": None}
+            # Only tear down local tunnel/keepalive/deployment/meter AFTER stop_session confirmed release!
+            t_status = self.tunnel.status()
+            if t_status.get("running") and t_status.get("session") == clean_session:
+                try:
+                    self.tunnel.stop()
+                    self._emit(log, "    已关闭关联的本地 SSH 隧道与防休眠保活进程")
+                except ColabCLIError as exc:
+                    self._emit(log, f"    ⚠️ 清理本地隧道警告：{exc}")
 
-        # Only tear down local tunnel/keepalive/deployment/meter AFTER stop_session confirmed release!
-        t_status = self.tunnel.status()
-        if t_status.get("running") and t_status.get("session") == clean_session:
             try:
-                self.tunnel.stop()
-                self._emit(log, "    已关闭关联的本地 SSH 隧道与防休眠保活进程")
-            except ColabCLIError as exc:
-                self._emit(log, f"    ⚠️ 清理本地隧道警告：{exc}")
+                self.keepalive.stop(clean_session)
+            except Exception as exc:  # noqa: BLE001
+                self._emit(log, f"    ⚠️ 清理本地保活进程警告：{exc}")
 
-        try:
-            self.keepalive.stop(clean_session)
-        except Exception as exc:  # noqa: BLE001
-            self._emit(log, f"    ⚠️ 清理本地保活进程警告：{exc}")
+            stopped_ep = stop_res.get("endpoint") or expected_endpoint
+            if stopped_ep:
+                try:
+                    self.leases.clear_endpoint(stopped_ep)
+                except OSError as exc:
+                    self._emit(log, f"    ⚠️ 清理本地租约文件警告：{exc}")
 
-        stopped_ep = stop_res.get("endpoint") or expected_endpoint
-        if stopped_ep:
+            usage_data = stop_res.get("usage") or {}
+            settlement: dict[str, Any] | None = None
             try:
-                self.leases.clear_endpoint(stopped_ep)
+                settlement = self.meter.settle_stop(
+                    clean_session,
+                    target_endpoint=stopped_ep,
+                    target_endpoint_verified_gone=bool(stop_res.get("endpoint_verified_gone", True)),
+                    fallback_gpu=stop_res.get("hardware") or None,
+                    end_balance_ccu=usage_data.get("balance_ccu"),
+                    current_rate_ccu_per_hour=usage_data.get("rate_ccu_per_hour"),
+                    usage_query_status=str(stop_res.get("usage_query_status", "query_failed")),
+                    remaining_sessions=stop_res.get("remaining_sessions") or [],
+                )
             except OSError as exc:
-                self._emit(log, f"    ⚠️ 清理本地租约文件警告：{exc}")
+                if not only_if_endpoint:
+                    raise
+                self._emit(log, f"    ⚠️ GPU 已确认释放，但写入本地计费结账文件失败：{exc}")
 
-        usage_data = stop_res.get("usage") or {}
-        settlement: dict[str, Any] | None = None
-        try:
-            settlement = self.meter.settle_stop(
-                clean_session,
-                target_endpoint=stopped_ep,
-                target_endpoint_verified_gone=bool(stop_res.get("endpoint_verified_gone", True)),
-                fallback_gpu=stop_res.get("hardware") or None,
-                end_balance_ccu=usage_data.get("balance_ccu"),
-                current_rate_ccu_per_hour=usage_data.get("rate_ccu_per_hour"),
-                usage_query_status=str(stop_res.get("usage_query_status", "query_failed")),
-                remaining_sessions=stop_res.get("remaining_sessions") or [],
-            )
-        except OSError as exc:
-            if not only_if_endpoint:
-                raise
-            self._emit(log, f"    ⚠️ GPU 已确认释放，但写入本地计费结账文件失败：{exc}")
+            try:
+                self.clear_deployment_if_session(clean_session, endpoint=stopped_ep)
+            except OSError as exc:
+                self._emit(log, f"    ⚠️ 清理本地部署状态警告：{exc}")
 
-        try:
-            self.clear_deployment_if_session(clean_session, endpoint=stopped_ep)
-        except OSError as exc:
-            self._emit(log, f"    ⚠️ 清理本地部署状态警告：{exc}")
-
-        if settlement is not None:
-            self._emit(log, "[3/3] 释放核验完成：\n" + settlement["report_text"])
-        return {
-            "stop": stop_res,
-            "billing": settlement,
-        }
+            if settlement is not None:
+                self._emit(log, "[3/3] 释放核验完成：\n" + settlement["report_text"])
+            return {
+                "stop": stop_res,
+                "billing": settlement,
+            }
 
     def check_remote_model_cache(
         self,

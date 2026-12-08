@@ -894,9 +894,13 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       networkRoute: null,
       lastSuccessNetworkRoute: null,
       networkRouteLoading: false,
+      networkRouteManualLoading: false,
+      networkRoutePromise: null,
+      networkRouteNotifyOnResolve: false,
       networkRouteStale: false,
       networkRouteError: '',
       networkRouteSeq: 0,
+      lastNetworkRouteAt: 0,
       routeDetailsOpen: false,
     };
 
@@ -908,6 +912,13 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       if (!iso) return '';
       try {
         return new Date(iso).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+      } catch { return ''; }
+    }
+
+    function formatIsoClockSeconds(iso) {
+      if (!iso) return '';
+      try {
+        return new Date(iso).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
       } catch { return ''; }
     }
 
@@ -1756,13 +1767,14 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
 
       const top = el('div', 'route-strip-top');
       const badges = el('div', 'route-strip-badges');
+      const latestClock = formatIsoClockSeconds(latest?.checked_at || lastOk?.checked_at);
 
       if (!displayRoute && state.networkRouteLoading) {
         badges.appendChild(el('span', 'muted', '正在检测 Google / Colab 代理出口与调度池...'));
       } else if (!displayRoute) {
         badges.appendChild(el('span', 'muted', state.networkRouteError ? `网络出口检测失败：${state.networkRouteError}` : '网络出口暂不可用'));
       } else {
-        const checkedClock = formatIsoClock(displayRoute.checked_at);
+        const checkedClock = formatIsoClockSeconds(displayRoute.checked_at);
         const exitCls = (displayRoute.restricted_region || isStale) ? 'badge warn' : (displayRoute.ok ? 'badge ok' : 'badge');
         const exitBase = displayRoute.ok ? `Google 出口：${displayRoute.google_country_label}` : 'Google 出口：未识别';
         const exitText = isStale ? `${exitBase}（已过期）` : exitBase;
@@ -1811,13 +1823,19 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         }
       }
 
+      const rightControls = el('div', '');
+      rightControls.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0;';
+      const cadenceText = latestClock ? `${latestClock} 检测 · 每 15s 自动检测` : '每 15s 自动检测';
+      const cadenceSpan = el('span', 'muted', cadenceText);
+      cadenceSpan.title = '页面打开时每 15 秒自动检测一次，切换代理后切回窗口也会自动复测';
       const refreshBtn = makeButton(
-        state.networkRouteLoading ? '检测中...' : '刷新出口',
+        state.networkRouteManualLoading ? '检测中...' : '刷新出口',
         'btn btn-ghost btn-sm',
         () => loadNetworkRoute({ refresh: true, notify: true })
       );
-      refreshBtn.disabled = state.networkRouteLoading;
-      top.append(badges, refreshBtn);
+      refreshBtn.disabled = state.networkRouteManualLoading;
+      rightControls.append(cadenceSpan, refreshBtn);
+      top.append(badges, rightControls);
       strip.appendChild(top);
 
       if (isStale && state.networkRouteError) {
@@ -1854,37 +1872,59 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       strip.appendChild(details);
     }
 
-    async function loadNetworkRoute({ refresh = false, notify = false } = {}) {
+    async function loadNetworkRoute({ refresh = false, notify = false, periodic = false } = {}) {
+      if (state.networkRoutePromise) {
+        if (periodic) return state.networkRoutePromise;
+        // Join the in-flight probe instead of firing a duplicate concurrent ?refresh=true request.
+        state.networkRouteManualLoading = true;
+        if (notify) state.networkRouteNotifyOnResolve = true;
+        renderNetworkRoute();
+        return state.networkRoutePromise;
+      }
+
       const seq = (state.networkRouteSeq += 1);
       state.networkRouteLoading = true;
-      renderNetworkRoute();
-      try {
-        const r = await api(`/api/v1/network/route${refresh ? '?refresh=true' : ''}`);
-        if (seq !== state.networkRouteSeq) return;
-        state.networkRoute = r;
-        if (r.ok) {
-          state.lastSuccessNetworkRoute = r;
-          state.networkRouteStale = false;
-          state.networkRouteError = '';
-        } else {
-          state.networkRouteError = summarizeError(r.probe_error || '未能识别 Google 出口地区', 120);
-          state.networkRouteStale = Boolean(state.lastSuccessNetworkRoute);
-        }
-        if (notify) {
-          if (r.ok) showToast(`当前 Google 出口：${r.google_country_label}${r.latency_ms != null ? `（${r.latency_ms}ms）` : ''}`);
-          else showToast(r.probe_error || '未能识别 Google 出口地区', 'err');
-        }
-      } catch (e) {
-        if (seq !== state.networkRouteSeq) return;
-        state.networkRouteStale = Boolean(state.lastSuccessNetworkRoute);
-        state.networkRouteError = summarizeError(e.message, 120);
-        if (notify) showToast(`刷新出口失败：${state.networkRouteError}`, 'err');
-      } finally {
-        if (seq === state.networkRouteSeq) {
-          state.networkRouteLoading = false;
-          renderNetworkRoute();
-        }
+      state.networkRouteNotifyOnResolve = Boolean(notify);
+      if (!periodic) {
+        state.networkRouteManualLoading = true;
+        renderNetworkRoute();
       }
+      const run = (async () => {
+        try {
+          const r = await api(`/api/v1/network/route${refresh ? '?refresh=true' : ''}`);
+          if (seq !== state.networkRouteSeq) return;
+          state.lastNetworkRouteAt = Date.now();
+          state.networkRoute = r;
+          if (r.ok) {
+            state.lastSuccessNetworkRoute = r;
+            state.networkRouteStale = false;
+            state.networkRouteError = '';
+          } else {
+            state.networkRouteError = summarizeError(r.probe_error || '未能识别 Google 出口地区', 120);
+            state.networkRouteStale = Boolean(state.lastSuccessNetworkRoute);
+          }
+          if (state.networkRouteNotifyOnResolve) {
+            if (r.ok) showToast(`当前 Google 出口：${r.google_country_label}${r.latency_ms != null ? `（${r.latency_ms}ms）` : ''}`);
+            else showToast(r.probe_error || '未能识别 Google 出口地区', 'err');
+          }
+        } catch (e) {
+          if (seq !== state.networkRouteSeq) return;
+          state.lastNetworkRouteAt = Date.now();
+          state.networkRouteStale = Boolean(state.lastSuccessNetworkRoute);
+          state.networkRouteError = summarizeError(e.message, 120);
+          if (state.networkRouteNotifyOnResolve) showToast(`刷新出口失败：${state.networkRouteError}`, 'err');
+        } finally {
+          if (seq === state.networkRouteSeq) {
+            state.networkRouteLoading = false;
+            state.networkRouteManualLoading = false;
+            state.networkRouteNotifyOnResolve = false;
+            state.networkRoutePromise = null;
+            renderNetworkRoute();
+          }
+        }
+      })();
+      state.networkRoutePromise = run;
+      return run;
     }
 
     async function loadUsage({ notify = false, periodic = false } = {}) {
@@ -2157,7 +2197,9 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       bar.replaceChildren();
       state.tasks.slice(0, 6).forEach(t => {
         const icon = t.status === 'running' ? '⏳' : t.status === 'succeeded' ? '✅' : t.status === 'cancelled' ? '🚫' : '❌';
-        bar.appendChild(makeButton(`${icon} ${t.title}`, `chip ${t.id === state.selectedTaskId ? 'active' : ''}`, () => {
+        const stamp = formatIsoClock(t.created_at);
+        const label = stamp ? `${icon} ${t.title} · ${stamp}` : `${icon} ${t.title}`;
+        bar.appendChild(makeButton(label, `chip ${t.id === state.selectedTaskId ? 'active' : ''}`, () => {
           state.activityCustomView = null;
           state.selectedTaskId = t.id;
           pollSelectedTask();
@@ -3483,7 +3525,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
 
     async function boot() {
       renderChat();
-      loadNetworkRoute();
+      loadNetworkRoute({ refresh: true });
       const results = await Promise.allSettled([
         loadOverview(),
         loadMachines(),
@@ -3502,8 +3544,21 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       maybeAutoSyncDrive();
     }
 
+    function maybeRefreshRouteOnResume() {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - state.lastNetworkRouteAt < 3000) return;
+      loadNetworkRoute({ refresh: true, periodic: true });
+    }
+    window.addEventListener('focus', maybeRefreshRouteOnResume);
+    document.addEventListener('visibilitychange', maybeRefreshRouteOnResume);
+
     boot();
     setInterval(() => { loadHealth(); pollTasks({ periodic: true }); }, 3500);
+    setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadNetworkRoute({ refresh: true, periodic: true });
+      }
+    }, 15000);
   </script>
 </body>
 </html>

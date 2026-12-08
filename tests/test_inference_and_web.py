@@ -1353,14 +1353,175 @@ def test_network_route_probe_region_decoding_and_api_caching(tmp_path: Path) -> 
     cfg = load_settings(models_file=models_file, state_dir=tmp_path / "state", output_dir=tmp_path / "out")
     app = create_app(settings=cfg, route_detector=_fake_detector)
     with TestClient(app) as tc:
+        idx = tc.get("/")
+        assert idx.status_code == 200
+        assert "no-store" in (idx.headers.get("cache-control") or "").lower()
+
         r1 = tc.get("/api/v1/network/route")
         assert r1.status_code == 200 and r1.json()["google_country_code"] == "TW"
         r2 = tc.get("/api/v1/network/route")
         assert r2.status_code == 200 and r2.json()["google_country_code"] == "TW"
-        assert calls["count"] == 1  # served from 60s cache
+        assert calls["count"] == 1  # served from short cache
         r3 = tc.get("/api/v1/network/route?refresh=true")
         assert r3.status_code == 200 and r3.json()["google_country_code"] == "US"
         assert calls["count"] == 2
+
+    # Live /api/v1/machines reconciles ONLY stale zombie meter records for the SAME pinned Colab account,
+    # preserving entries belonging to another account!
+    class _EmptyColabClient:
+        def __init__(self) -> None:
+            self.seen_pin: str = ""
+
+        def active_colab_account_identity(self) -> tuple[str, str]:
+            return "prof-a", "acct-a"
+
+        def colab_account_fingerprint_for_profile(self, profile: str) -> str:
+            return "acct-a" if profile == "prof-a" else ""
+
+        def sessions(self, *, pin_account: str = "") -> list[object]:
+            self.seen_pin = pin_account
+            return []
+
+    empty_cli = _EmptyColabClient()
+    cfg_reconcile = load_settings(
+        models_file=models_file, state_dir=tmp_path / "state_rec", output_dir=tmp_path / "out_rec"
+    )
+    app_rec = create_app(settings=cfg_reconcile, colab_client=empty_cli)  # type: ignore[arg-type]
+    app_rec.state.meter.record_start(
+        "zombie-t4", "T4", endpoint="ep-zombie", account_fingerprint="acct-a", now_ts=1_700_000_000.0
+    )
+    app_rec.state.meter.record_start(
+        "other-acct-l4", "L4", endpoint="ep-other", account_fingerprint="acct-b", now_ts=1_700_000_000.0
+    )
+    assert len(app_rec.state.meter.active_sessions()) == 2
+    with TestClient(app_rec) as tc:
+        m_resp = tc.get("/api/v1/machines")
+        assert m_resp.status_code == 200
+        assert empty_cli.seen_pin == "prof-a"
+        assert m_resp.json()["sessions"] == []
+        remaining = m_resp.json()["meter_active"]
+        assert [item["session"] for item in remaining] == ["other-acct-l4"]
+
+    # Verify stop_machine holds `stop_<session>.lock` through tunnel teardown until settle_stop finishes,
+    # so concurrent reconciliation cannot erase duration/CCU from the settlement report.
+    class _StopRaceClient:
+        def stop_session(self, session: str, **_kwargs: object) -> dict[str, object]:
+            return {
+                "session": session,
+                "endpoint": "ep-stop-race",
+                "endpoint_verified_gone": True,
+                "hardware": "T4",
+                "remaining_sessions": [],
+                "usage": {"balance_ccu": 995.0, "rate_ccu_per_hour": 0.0},
+                "usage_query_status": "ok",
+            }
+
+    app_stop = create_app(settings=cfg_reconcile, colab_client=_StopRaceClient())  # type: ignore[arg-type]
+    app_stop.state.meter.record_start(
+        "race-t4",
+        "T4",
+        endpoint="ep-stop-race",
+        start_balance_ccu=1000.0,
+        account_fingerprint="acct-a",
+        now_ts=1_700_000_000.0,
+    )
+    reconcile_called = {"removed": None}
+    orig_tunnel_status = app_stop.state.tunnel.status
+
+    def _racy_tunnel_status() -> dict[str, object]:
+        # Simulate `/api/v1/machines` reconciling right after `stop_session` released `session_race-t4.lock`!
+        reconcile_called["removed"] = app_stop.state.meter.reconcile_live_sessions(
+            [], current_account_fingerprint="acct-a", min_age_sec=60.0
+        )
+        return orig_tunnel_status()
+
+    app_stop.state.tunnel.status = _racy_tunnel_status  # type: ignore[method-assign]
+    stop_out = app_stop.state.workstation.stop_machine(session="race-t4")
+    assert reconcile_called["removed"] == []
+    assert stop_out["billing"]["elapsed_sec"] is not None
+    assert stop_out["billing"]["estimated_ccu"] is not None
+    assert stop_out["billing"]["balance_delta_ccu"] == pytest.approx(5.0, abs=0.002)
+
+    # A -> B -> A active-account flip during start_machine():
+    # 1) A client that CANNOT pin `pin_account` must leave `account_fingerprint == ""` (never wrongly attribute A).
+    # 2) A client that pins `pin_account="prof-a"` binds allocation to prof-a (immune to active A -> B -> A flips),
+    #    unless prof-a itself is replaced by another user identity!
+    class _UnpinnedAbaClient:
+        def __init__(self) -> None:
+            self.active = "acct-a"
+
+        def active_colab_account_identity(self) -> tuple[str, str]:
+            return self.active, self.active
+
+        def colab_account_fingerprint_for_profile(self, profile: str) -> str:
+            return profile
+
+        def usage(self) -> object:
+            return type("U", (), {"balance_ccu": 1000.0})()
+
+        def ensure_session(self, session: str, gpu: str, **kwargs: object) -> tuple[SessionInfo, bool]:
+            # Unpinned client: active flips A -> B -> A so B allocated it while before/after both saw A
+            self.active = "acct-b"
+            self.active = "acct-a"
+            info = SessionInfo(name=session, exists=True, endpoint="ep-flip-b", hardware=gpu, variant="GPU")
+            on_locked = kwargs.get("on_locked")
+            if callable(on_locked):
+                on_locked(info, True)
+            return info, True
+
+        def exec_python(self, *_args: object, **_kwargs: object) -> object:
+            return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    cfg_flip = load_settings(
+        models_file=models_file, state_dir=tmp_path / "state_flip", output_dir=tmp_path / "out_flip"
+    )
+    app_flip = create_app(settings=cfg_flip, colab_client=_UnpinnedAbaClient())  # type: ignore[arg-type]
+    app_flip.state.workstation.start_machine(session="flip-sess", gpu="T4", mount_drive=False)
+    flip_entry = app_flip.state.meter.get_entry("flip-sess")
+    assert flip_entry is not None
+    assert flip_entry["account_fingerprint"] == ""
+    assert app_flip.state.meter.reconcile_live_sessions([], current_account_fingerprint="acct-a", min_age_sec=0.0) == []
+
+    class _PinnedAbaClient:
+        def __init__(self) -> None:
+            self.active_profile = "prof-a"
+            self.profiles = {"prof-a": "fp-a", "prof-b": "fp-b"}
+            self.seen_pin = ""
+
+        def active_colab_account_identity(self) -> tuple[str, str]:
+            return self.active_profile, self.profiles[self.active_profile]
+
+        def colab_account_fingerprint_for_profile(self, profile: str) -> str:
+            return self.profiles.get(profile, "")
+
+        def usage(self) -> object:
+            return type("U", (), {"balance_ccu": 1000.0})()
+
+        def ensure_session(
+            self, session: str, gpu: str, *, pin_account: str = "", **kwargs: object
+        ) -> tuple[SessionInfo, bool]:
+            self.seen_pin = pin_account
+            # Even if active_profile flips A -> B -> A, pin_account stays "prof-a"!
+            self.active_profile = "prof-b"
+            self.active_profile = "prof-a"
+            info = SessionInfo(name=session, exists=True, endpoint="ep-pinned-a", hardware=gpu, variant="GPU")
+            on_locked = kwargs.get("on_locked")
+            if callable(on_locked):
+                on_locked(info, True)
+            return info, True
+
+        def exec_python(self, *_args: object, **_kwargs: object) -> object:
+            return type("P", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    pinned_cli = _PinnedAbaClient()
+    cfg_pin = load_settings(
+        models_file=models_file, state_dir=tmp_path / "state_pin", output_dir=tmp_path / "out_pin"
+    )
+    app_pin = create_app(settings=cfg_pin, colab_client=pinned_cli)  # type: ignore[arg-type]
+    app_pin.state.workstation.start_machine(session="pin-sess", gpu="T4", mount_drive=False)
+    assert pinned_cli.seen_pin == "prof-a"
+    pin_entry = app_pin.state.meter.get_entry("pin-sess")
+    assert pin_entry is not None and pin_entry["account_fingerprint"] == "fp-a"
 
 
 def test_network_route_security_proxy_semantics_public_logs_and_concurrency(

@@ -223,6 +223,67 @@ def test_billing_meter_multi_session_and_unknown_rate_reporting(tmp_path: Path) 
     assert "0.00 CCU/h (已核验停止计费)" in verified_zero["report_text"]
     assert verified_zero["balance_delta_ccu"] == pytest.approx(10.0, abs=0.002)
 
+    # Reusing the same live endpoint under a different active account OR mismatched GPU label
+    # MUST preserve original start time and owner!
+    meter.record_start("owner-a-sess", "T4", endpoint="ep-owner-a", account_fingerprint="acct-a", now_ts=t0)
+    reused_diff_acct = meter.record_start(
+        "owner-a-sess", "L4", endpoint="ep-owner-a", account_fingerprint="acct-b", now_ts=t0 + 7200
+    )
+    assert reused_diff_acct.started_at == t0
+    assert reused_diff_acct.account_fingerprint == "acct-a"
+    assert reused_diff_acct.gpu == "T4"
+    # Active account B seeing [] must NOT prune A's reused session!
+    assert meter.reconcile_live_sessions([], current_account_fingerprint="acct-b", min_age_sec=60.0, now_ts=t0 + 7300) == []
+
+    # Reconcile stale zombie meter entries while preserving other accounts, legacy unscoped entries,
+    # live, young, protected, endpoint-less-with-anonymous, dangling-symlink, and lock-held sessions.
+    from colab_studio.locking import file_lock
+
+    meter.record_start("stale-gone", "T4", endpoint="ep-stale", account_fingerprint="acct-a", now_ts=t0)
+    meter.record_start("other-acct", "T4", endpoint="ep-other", account_fingerprint="acct-b", now_ts=t0)
+    meter.record_start("legacy-unscoped", "T4", endpoint="ep-legacy", now_ts=t0)
+    meter.record_start("still-live", "L4", endpoint="ep-live", account_fingerprint="acct-a", now_ts=t0)
+    meter.record_start("brand-new", "T4", endpoint="ep-new", account_fingerprint="acct-a", now_ts=t0 + 990)
+    meter.record_start("ui-protected", "T4", endpoint="ep-prot", account_fingerprint="acct-a", now_ts=t0)
+    meter.record_start("lock-held", "T4", endpoint="ep-locked", account_fingerprint="acct-a", now_ts=t0)
+    meter.record_start("stop-lock-held", "T4", endpoint="ep-stopping", account_fingerprint="acct-a", now_ts=t0)
+    meter.record_start("dangling-lock", "T4", endpoint="ep-dangling", account_fingerprint="acct-a", now_ts=t0)
+    meter.record_start("no-ep-anon", "T4", endpoint="", account_fingerprint="acct-a", now_ts=t0)
+
+    # Empty account fingerprint refuses to prune anything
+    assert meter.reconcile_live_sessions([], current_account_fingerprint="", min_age_sec=60.0, now_ts=t0 + 1000.0) == []
+
+    locks_dir = tmp_path / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    (locks_dir / "session_dangling-lock.lock").symlink_to(tmp_path / "nonexistent_target")
+
+    with file_lock(locks_dir / "session_lock-held.lock"), file_lock(locks_dir / "stop_stop-lock-held.lock"):
+        removed = meter.reconcile_live_sessions(
+            [
+                {"name": "owner-a-sess", "endpoint": "ep-owner-a"},
+                {"name": "still-live", "endpoint": "ep-live"},
+                {"name": "?", "endpoint": "ep-anon-t4"},
+            ],
+            current_account_fingerprint="acct-a",
+            protected_sessions={"ui-protected"},
+            min_age_sec=60.0,
+            now_ts=t0 + 1000.0,
+        )
+    assert removed == ["stale-gone"]
+    remaining_names = {entry["session"] for entry in meter.active_sessions(now_ts=t0 + 1000.0)}
+    assert remaining_names == {
+        "owner-a-sess",
+        "other-acct",
+        "legacy-unscoped",
+        "still-live",
+        "brand-new",
+        "ui-protected",
+        "lock-held",
+        "stop-lock-held",
+        "dangling-lock",
+        "no-ep-anon",
+    }
+
 
 def test_download_pattern_validation_and_preset_filtering() -> None:
     reg = ModelRegistry(REPO_ROOT / "models.yaml")

@@ -26,6 +26,10 @@ class TaskHandle:
     cancel_event: threading.Event
 
 
+def _local_clock() -> str:
+    return datetime.now().astimezone().strftime("%H:%M:%S")
+
+
 class LocalTaskManager:
     """Runs blocking orchestration operations (download/deploy/up/stop) off the HTTP event loop."""
 
@@ -116,7 +120,7 @@ class LocalTaskManager:
                         self._cancel_events.pop(item["id"], None)
 
         def log_fn(line: str) -> None:
-            stamp = datetime.now(UTC).strftime("%H:%M:%S")
+            stamp = _local_clock()
             safe_line = self._scrub(line)
             with self._cond:
                 entry["logs"].append(f"[{stamp}] {safe_line}")
@@ -142,7 +146,7 @@ class LocalTaskManager:
                     entry["status"] = "succeeded"
                     entry["result"] = result
                     if cancel_event.is_set():
-                        stamp = datetime.now(UTC).strftime("%H:%M:%S")
+                        stamp = _local_clock()
                         entry["meta"]["cancel_arrived_late"] = True
                         entry["logs"].append(
                             f"[{stamp}] 取消请求到达时任务已完成，本次结果有效（如已开启机器，请按需手动关机）。"
@@ -153,7 +157,7 @@ class LocalTaskManager:
             except TaskCancelledError as exc:
                 safe_err = self._scrub(str(exc))
                 with self._cond:
-                    stamp = datetime.now(UTC).strftime("%H:%M:%S")
+                    stamp = _local_clock()
                     entry["status"] = "cancelled"
                     entry["error"] = safe_err
                     entry["logs"].append(f"[{stamp}] 任务已取消：{safe_err}")
@@ -202,7 +206,7 @@ class LocalTaskManager:
                 raise ValueError(f"任务 '{task_id}' 不支持取消")
             if not ev.is_set():
                 ev.set()
-                stamp = datetime.now(UTC).strftime("%H:%M:%S")
+                stamp = _local_clock()
                 item["logs"].append(f"[{stamp}] 已收到取消请求，正在终止任务...")
                 self._cond.notify_all()
             return {**self._snapshot(item), "cancelling": True}
