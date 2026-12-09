@@ -5,26 +5,32 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import errno
 import io
 import json
 import math
 import os
+import posixpath
+import re
+import stat
 import struct
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 from fastapi import HTTPException
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, field_validator
 
-from colab_studio.locking import append_jsonl_safe, atomic_write_bytes, file_lock, lock_path_for
+from colab_studio.locking import append_jsonl_safe, atomic_write_bytes, atomic_write_text, file_lock, lock_path_for
 
 MAX_SEED = 2**32 - 1
 ALLOWED_REMOTE_HEALTH_STATUSES = frozenset({"loading", "ready", "error"})
+_HISTORY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_PNG_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,195}\.[Pp][Nn][Gg]$")
 
 
 class ChatMessageInput(BaseModel):
@@ -429,30 +435,143 @@ def parse_remote_chat_payload(resp: httpx.Response) -> dict[str, Any]:
     }
 
 
+def validate_history_id(record_id: str) -> str:
+    if not isinstance(record_id, str) or not _HISTORY_ID_RE.fullmatch(record_id):
+        raise HTTPException(status_code=400, detail="无效的图片记录 ID")
+    return record_id
+
+
+def _extract_image_filename(record: dict[str, Any], images_dir: Path) -> str | None:
+    url_name: str | None = None
+    image_url = record.get("image_url")
+    if image_url is not None and image_url != "":
+        if not isinstance(image_url, str) or not image_url.startswith("/images/"):
+            raise HTTPException(status_code=400, detail="图片记录中的文件路径无效，已拒绝删除")
+        candidate = image_url[len("/images/") :]
+        if not _SAFE_PNG_FILENAME_RE.fullmatch(candidate):
+            raise HTTPException(status_code=400, detail="图片记录中的文件名无效（仅支持本地 PNG），已拒绝删除")
+        url_name = candidate
+
+    file_name: str | None = None
+    image_file = record.get("image_file")
+    if image_file is not None and image_file != "":
+        if not isinstance(image_file, str):
+            raise HTTPException(status_code=400, detail="图片记录中的本地路径无效，已拒绝删除")
+        p = Path(image_file)
+        candidate = p.name
+        if ".." in p.parts or not _SAFE_PNG_FILENAME_RE.fullmatch(candidate):
+            raise HTTPException(status_code=400, detail="图片记录中的本地文件名无效（仅支持本地 PNG），已拒绝删除")
+        try:
+            same_dir = not p.parent.is_symlink() and p.parent.resolve() == images_dir.resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail="无法校验图片记录路径，已拒绝删除") from exc
+        if not same_dir:
+            raise HTTPException(status_code=400, detail="图片记录指向目录外路径，已拒绝删除")
+        file_name = candidate
+
+    if url_name is not None and file_name is not None and url_name != file_name:
+        raise HTTPException(status_code=400, detail="图片记录中的 image_url 与 image_file 不一致，已拒绝删除")
+
+    return url_name or file_name
+
+
+def _extract_kept_image_relpaths(record: dict[str, Any], images_dir: Path) -> set[str]:
+    relpaths: set[str] = set()
+    image_url = record.get("image_url")
+    if isinstance(image_url, str) and image_url and "\x00" not in image_url:
+        try:
+            parsed = urlparse(image_url)
+        except ValueError:
+            parsed = None
+        if parsed is not None and not parsed.scheme and not parsed.netloc and parsed.path:
+            for raw_path in (parsed.path, unquote(parsed.path)):
+                if "\x00" in raw_path:
+                    continue
+                norm_path = posixpath.normpath(raw_path)
+                if norm_path.startswith("/images/"):
+                    rel = norm_path[len("/images/") :]
+                    if rel and rel not in {".", ".."} and not rel.startswith("/") and ".." not in rel.split("/"):
+                        relpaths.add(rel)
+
+    image_file = record.get("image_file")
+    if isinstance(image_file, str) and image_file and "\x00" not in image_file:
+        p = Path(image_file)
+        if ".." not in p.parts:
+            try:
+                rel_p = p.relative_to(images_dir)
+            except ValueError:
+                rel_p = None
+            if rel_p is None:
+                try:
+                    if not p.parent.is_symlink():
+                        rel_p = p.resolve().relative_to(images_dir.resolve())
+                except (OSError, ValueError):
+                    rel_p = None
+            if rel_p is not None and rel_p.parts and not any(part in {"", ".", ".."} for part in rel_p.parts):
+                relpaths.add(rel_p.as_posix())
+    return relpaths
+
+
+def _read_jsonl_unlocked(file_path: Path) -> tuple[bytes, list[tuple[str, dict[str, Any]]], bool]:
+    """Read and parse a regular JSONL file without following symlinks (caller must hold file_lock)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(file_path), flags)
+    except FileNotFoundError:
+        return b"", [], False
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise HTTPException(
+                status_code=400,
+                detail=f"历史记录文件 {file_path.name} 不是常规文件（可能是符号链接或目录），已拒绝访问",
+            ) from exc
+        raise HTTPException(status_code=500, detail=f"无法打开历史记录文件 {file_path.name}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HTTPException(
+                status_code=400,
+                detail=f"历史记录文件 {file_path.name} 不是常规文件，已拒绝访问",
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=500, detail=f"历史记录文件 {file_path.name} UTF-8 编码损坏") from exc
+
+    entries: list[tuple[str, dict[str, Any]]] = []
+    # Match physical newline semantics (LF / CRLF / CR) without splitting on Unicode U+2028/U+2029 inside JSON strings.
+    for line_no, raw_line in enumerate(io.StringIO(text, newline=None), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"历史记录文件 {file_path.name} 第 {line_no} 行 JSON 格式损坏：{exc}",
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise HTTPException(
+                status_code=500,
+                detail=f"历史记录文件 {file_path.name} 第 {line_no} 行不是 JSON 对象",
+            )
+        entries.append((line, parsed))
+    return raw_bytes, entries, True
+
+
 def read_jsonl_records(file_path: Path) -> list[dict[str, Any]]:
     with file_lock(lock_path_for(file_path)):
-        if not file_path.exists():
-            return []
-        records: list[dict[str, Any]] = []
-        with file_path.open("r", encoding="utf-8") as fh:
-            for line_no, raw_line in enumerate(fh, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"历史记录文件 {file_path.name} 第 {line_no} 行 JSON 格式损坏：{exc}",
-                    ) from exc
-                if not isinstance(parsed, dict):
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"历史记录文件 {file_path.name} 第 {line_no} 行不是 JSON 对象",
-                    )
-                records.append(parsed)
-        return records
+        _, entries, _ = _read_jsonl_unlocked(file_path)
+        return [parsed for _, parsed in entries]
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -704,3 +823,131 @@ class InferenceService:
                 raise HTTPException(status_code=500, detail=f"写入对话历史失败：{exc}") from exc
 
         return record
+
+    def _delete_image_sync(self, image_id: str) -> dict[str, Any]:
+        validate_history_id(image_id)
+        with file_lock(lock_path_for(self.image_history_file)):
+            original_bytes, entries, exists = _read_jsonl_unlocked(self.image_history_file)
+            if not exists:
+                raise HTTPException(status_code=404, detail=f"未找到图片记录：{image_id}")
+
+            kept_lines: list[str] = []
+            kept_records: list[dict[str, Any]] = []
+            removed_records: list[dict[str, Any]] = []
+            for line, parsed in entries:
+                if parsed.get("id") == image_id:
+                    removed_records.append(parsed)
+                else:
+                    kept_lines.append(line)
+                    kept_records.append(parsed)
+
+            if not removed_records:
+                raise HTTPException(status_code=404, detail=f"未找到图片记录：{image_id}")
+            if len(removed_records) > 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"历史记录中存在多条相同 ID（{image_id}），为避免误删已拒绝操作",
+                )
+
+            target_filename = _extract_image_filename(removed_records[0], self.images_dir)
+
+            kept_relpaths: set[str] = set()
+            for rec in kept_records:
+                kept_relpaths.update(_extract_kept_image_relpaths(rec, self.images_dir))
+
+            dir_fd: int | None = None
+            unlink_target: str | None = None
+            deleted_files: list[str] = []
+            try:
+                if target_filename is not None:
+                    try:
+                        dir_fd = os.open(
+                            str(self.images_dir),
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        )
+                    except FileNotFoundError:
+                        dir_fd = None
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise HTTPException(
+                                status_code=400,
+                                detail="本地图片目录异常（符号链接或非目录），已拒绝删除",
+                            ) from exc
+                        raise HTTPException(
+                            status_code=500,
+                            detail="无法访问本地图片目录，已取消删除",
+                        ) from exc
+
+                if dir_fd is not None and target_filename is not None:
+                    try:
+                        target_st = os.lstat(target_filename, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        target_st = None
+                    except OSError as exc:
+                        raise HTTPException(
+                            status_code=500,
+                            detail="无法检查目标图片文件状态，已取消删除",
+                        ) from exc
+
+                    if target_st is not None:
+                        if not stat.S_ISREG(target_st.st_mode):
+                            raise HTTPException(
+                                status_code=400,
+                                detail="目标图片路径不是常规文件（可能是符号链接或目录），已拒绝删除",
+                            )
+                        shared_on_fs = target_filename in kept_relpaths
+                        if not shared_on_fs:
+                            target_identity = (target_st.st_dev, target_st.st_ino)
+                            for kept_rel in kept_relpaths:
+                                for stat_fn in (os.lstat, os.stat):
+                                    try:
+                                        kept_st = stat_fn(kept_rel, dir_fd=dir_fd)
+                                    except OSError:
+                                        continue
+                                    if (kept_st.st_dev, kept_st.st_ino) == target_identity:
+                                        shared_on_fs = True
+                                        break
+                                if shared_on_fs:
+                                    break
+
+                        if not shared_on_fs:
+                            unlink_target = target_filename
+
+                new_content = ("\n".join(kept_lines) + "\n") if kept_lines else ""
+                try:
+                    atomic_write_text(self.image_history_file, new_content)
+                except OSError as exc:
+                    raise HTTPException(status_code=500, detail="更新本地历史记录失败") from exc
+
+                if dir_fd is not None and unlink_target is not None:
+                    try:
+                        os.unlink(unlink_target, dir_fd=dir_fd)
+                        deleted_files.append(unlink_target)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        try:
+                            atomic_write_bytes(self.image_history_file, original_bytes)
+                        except OSError:
+                            pass
+                        raise HTTPException(
+                            status_code=500,
+                            detail="删除本地图片文件失败，请检查文件权限",
+                        ) from exc
+            finally:
+                if dir_fd is not None:
+                    os.close(dir_fd)
+
+            return {
+                "deleted": True,
+                "id": image_id,
+                "removed_records": 1,
+                "file_deleted": bool(deleted_files),
+                "deleted_files": deleted_files,
+                "remaining": len(kept_records),
+            }
+
+    async def delete_image(self, image_id: str) -> dict[str, Any]:
+        validate_history_id(image_id)
+        async with self._lock:
+            return await asyncio.to_thread(self._delete_image_sync, image_id)

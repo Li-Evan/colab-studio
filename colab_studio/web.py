@@ -264,7 +264,11 @@ def create_app(
 
     @application.get("/api/history")
     async def get_image_history() -> list[dict[str, Any]]:
-        return read_jsonl_records(inference.image_history_file)
+        return await asyncio.to_thread(read_jsonl_records, inference.image_history_file)
+
+    @application.delete("/api/history/{image_id}")
+    async def delete_image_history(image_id: str) -> dict[str, Any]:
+        return await inference.delete_image(image_id)
 
     @application.post("/api/generate")
     async def generate_image(req: GenerateRequest) -> dict[str, Any]:

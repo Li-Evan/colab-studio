@@ -708,7 +708,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
   <!-- Generic Confirmation Modal (replaces native confirm) -->
   <dialog id="confirmActionDialog">
     <h3 id="confirmActionTitle">确认操作</h3>
-    <div class="muted" id="confirmActionDesc" style="line-height:1.6;"></div>
+    <div class="muted" id="confirmActionDesc" style="line-height:1.6;white-space:pre-line;"></div>
     <div class="dialog-footer">
       <button class="btn" id="btnCancelConfirmAction" type="button">取消</button>
       <button class="btn btn-danger-solid" id="btnOkConfirmAction" type="button">确认</button>
@@ -902,6 +902,8 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       networkRouteSeq: 0,
       lastNetworkRouteAt: 0,
       routeDetailsOpen: false,
+      deletingImageIds: new Set(),
+      imageHistoryReqSeq: 0,
     };
 
     function nowClock() {
@@ -976,7 +978,11 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       const text = await res.text();
       let data;
       try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (!res.ok) {
+        const err = new Error(data.detail || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
       return data;
     }
 
@@ -3087,11 +3093,90 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
       showToast('已填入历史参数');
     }
 
+    function setImageDeleteButtonState(imageId, deleting, targetBtn = null) {
+      if (targetBtn) {
+        targetBtn.disabled = deleting;
+        targetBtn.textContent = deleting ? '删除中...' : '删除';
+      }
+      document.querySelectorAll('#imageGallery button[data-delete-image-id]').forEach(btn => {
+        if (btn.dataset.deleteImageId === imageId) {
+          btn.disabled = deleting;
+          btn.textContent = deleting ? '删除中...' : '删除';
+        }
+      });
+    }
+
+    function removeImageCardLocally(rec, card) {
+      if (rec && state.imageRecords.get(rec.id) === rec) {
+        state.imageRecords.delete(rec.id);
+      }
+      if (card && card.isConnected) {
+        card.remove();
+      } else if (rec && rec.id) {
+        document.querySelectorAll('#imageGallery .media-card').forEach(node => {
+          if (node.dataset.imageId === rec.id) node.remove();
+        });
+      }
+      const box = document.getElementById('imageGallery');
+      const statusEl = document.getElementById('imageHistoryStatus');
+      const remainingCards = box.querySelectorAll('.media-card').length;
+      if (remainingCards > 0) {
+        statusEl.className = 'muted';
+        statusEl.textContent = `本地历史共 ${remainingCards} 张`;
+      } else {
+        statusEl.className = 'muted';
+        statusEl.textContent = '';
+        box.replaceChildren(el('div', 'muted', '还没有生成过图片，输入描述开始第一张吧。'));
+      }
+    }
+
+    function confirmDeleteImage(rec, card = null, delBtn = null) {
+      if (!rec || !rec.id || state.deletingImageIds.has(rec.id)) return;
+      const rawPrompt = String(rec.prompt || '').trim();
+      const preview = rawPrompt.length > 60 ? `${rawPrompt.slice(0, 60)}…` : rawPrompt;
+      const desc = preview
+        ? `提示词：「${preview}」\n将同时删除这条历史记录和本地保存的 PNG 图片文件，删除后无法恢复。`
+        : '将同时删除这条历史记录和本地保存的 PNG 图片文件，删除后无法恢复。';
+      openConfirmModal(
+        '删除这张图片？',
+        desc,
+        '确认删除',
+        async () => {
+          if (state.deletingImageIds.has(rec.id)) return;
+          state.deletingImageIds.add(rec.id);
+          setImageDeleteButtonState(rec.id, true, delBtn);
+          let deletedOrGone = false;
+          try {
+            await api(`/api/history/${encodeURIComponent(rec.id)}`, { method: 'DELETE' });
+            deletedOrGone = true;
+            showToast('已删除图片');
+          } catch (e) {
+            if (e && e.status === 404) {
+              deletedOrGone = true;
+              showToast('该图片记录已不存在，已刷新列表');
+            } else {
+              showToast(e.message || '删除图片失败', 'err');
+            }
+          } finally {
+            state.deletingImageIds.delete(rec.id);
+            if (deletedOrGone) {
+              removeImageCardLocally(rec, card);
+              await loadImageHistory();
+            } else {
+              setImageDeleteButtonState(rec.id, false, delBtn);
+            }
+          }
+        }
+      );
+    }
+
     async function loadImageHistory() {
       const box = document.getElementById('imageGallery');
       const statusEl = document.getElementById('imageHistoryStatus');
+      const reqSeq = ++state.imageHistoryReqSeq;
       try {
         const items = await api('/api/history');
+        if (reqSeq !== state.imageHistoryReqSeq) return;
         statusEl.className = 'muted';
         statusEl.textContent = items.length ? `本地历史共 ${items.length} 张` : '';
         state.imageRecords.clear();
@@ -3103,6 +3188,7 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
         items.slice().reverse().forEach(rec => {
           state.imageRecords.set(rec.id, rec);
           const card = el('div', 'media-card');
+          if (typeof rec.id === 'string' && rec.id) card.dataset.imageId = rec.id;
           const img = document.createElement('img');
           img.src = typeof rec.image_url === 'string' && rec.image_url.startsWith('/images/') ? rec.image_url : '';
           img.loading = 'lazy';
@@ -3114,17 +3200,26 @@ cws train register-lora &lt;job_id&gt; --key qwen2.5-7b-my-lora --json</div>
           const metaDiv = el('div', 'muted mono', `${rec.width}×${rec.height} · ${rec.steps}步 · seed ${rec.seed ?? '-'} · ${rec.elapsed_sec ?? '-'}s`);
 
           const actions = el('div');
-          actions.style.cssText = 'display:flex;gap:6px;margin-top:4px;';
+          actions.style.cssText = 'display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;align-items:center;';
           const dlLink = el('a', 'btn btn-sm', '下载 PNG');
           dlLink.href = img.src;
           dlLink.download = `${rec.id || 'image'}.png`;
-          actions.append(dlLink, makeButton('复用参数', 'btn btn-sm', () => reuseImageParams(state.imageRecords.get(rec.id))));
+          actions.append(dlLink, makeButton('复用参数', 'btn btn-sm', () => reuseImageParams(rec)));
+          if (typeof rec.id === 'string' && rec.id.trim()) {
+            const isDeleting = state.deletingImageIds.has(rec.id);
+            const delBtn = makeButton(isDeleting ? '删除中...' : '删除', 'btn btn-danger btn-sm', () => confirmDeleteImage(rec, card, delBtn));
+            delBtn.dataset.deleteImageId = rec.id;
+            delBtn.disabled = isDeleting;
+            delBtn.style.marginLeft = 'auto';
+            actions.appendChild(delBtn);
+          }
 
           body.append(promptDiv, metaDiv, actions);
           card.append(img, body);
           box.appendChild(card);
         });
       } catch (e) {
+        if (reqSeq !== state.imageHistoryReqSeq) return;
         statusEl.className = 'err-inline';
         statusEl.textContent = `加载图片历史失败：${e.message}`;
       }

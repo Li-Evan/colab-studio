@@ -212,11 +212,15 @@ def test_web_rejects_malformed_video_and_chat_payloads(
 
 
 def test_append_jsonl_safe_preserves_file_on_write_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    from colab_studio import locking
+
     hist = tmp_path / "history.jsonl"
     append_jsonl_safe(hist, json.dumps({"id": "first"}))
     before = hist.read_bytes()
 
-    orig_open = Path.open
+    orig_fdopen = os.fdopen
 
     class FailingWriter:
         def __init__(self, real_fh):
@@ -227,6 +231,18 @@ def test_append_jsonl_safe_preserves_file_on_write_error(tmp_path: Path, monkeyp
 
         def __exit__(self, *args):
             return self._fh.__exit__(*args)
+
+        def read(self, *args, **kwargs):
+            return self._fh.read(*args, **kwargs)
+
+        def seek(self, *args, **kwargs):
+            return self._fh.seek(*args, **kwargs)
+
+        def tell(self):
+            return self._fh.tell()
+
+        def fileno(self):
+            return self._fh.fileno()
 
         def write(self, data: bytes) -> int:
             self._fh.write(data[:5])  # simulate partial write before ENOSPC!
@@ -239,17 +255,17 @@ def test_append_jsonl_safe_preserves_file_on_write_error(tmp_path: Path, monkeyp
         def flush(self) -> None:
             self._fh.flush()
 
-    def patched_open(self: Path, mode: str = "r", *args, **kwargs):
-        fh = orig_open(self, mode, *args, **kwargs)
-        if self == hist and mode == "ab":
+    def patched_fdopen(fd: int, mode: str = "r", *args, **kwargs):
+        fh = orig_fdopen(fd, mode, *args, **kwargs)
+        if mode == "r+b":
             return FailingWriter(fh)
         return fh
 
-    monkeypatch.setattr(Path, "open", patched_open)
-    with pytest.raises(OSError, match="No space left"):
-        append_jsonl_safe(hist, json.dumps({"id": "second"}))
+    with monkeypatch.context() as mp:
+        mp.setattr(locking.os, "fdopen", patched_fdopen)
+        with pytest.raises(OSError, match="No space left"):
+            append_jsonl_safe(hist, json.dumps({"id": "second"}))
 
-    monkeypatch.setattr(Path, "open", orig_open)
     assert hist.read_bytes() == before
 
     # Self-heal a leftover SIGKILL partial line (missing trailing newline) before appending next valid line!
@@ -1885,3 +1901,525 @@ def test_network_route_security_proxy_semantics_public_logs_and_concurrency(
         detail = r_err.json()["detail"]
         for secret in ("secretuser", "secretpass", "topsecret", "boom"):
             assert secret not in detail
+
+
+def test_delete_image_history_end_to_end_and_security(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import os
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(12, 34, 56)).save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    models_copy = tmp_path / "models.yaml"
+    models_copy.write_text((REPO_ROOT / "models.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    out_dir = tmp_path / "outputs"
+    cfg = load_settings(models_file=models_copy, state_dir=tmp_path / "state", output_dir=out_dir)
+
+    counter = {"n": 0}
+
+    def _gen_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/generate":
+            counter["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "image_base64": png_b64,
+                    "seed": 100 + counter["n"],
+                    "elapsed_sec": 1.25,
+                    "model": "stabilityai/stable-diffusion-xl-base-1.0",
+                    "model_key": "sdxl-base",
+                },
+            )
+        return httpx.Response(404)
+
+    app = create_app(settings=cfg, transport=httpx.MockTransport(_gen_handler))
+    with TestClient(app) as tc:
+        # 1) Missing history file returns 404
+        assert tc.delete("/api/history/20261209_120000_abcdef").status_code == 404
+
+        # 2) Generate two real images and verify deleting one removes record + PNG while keeping the other
+        r1 = tc.post("/api/generate", json={"prompt": "first prompt"})
+        r2 = tc.post("/api/generate", json={"prompt": "second prompt"})
+        assert r1.status_code == 200 and r2.status_code == 200
+        rec1 = r1.json()
+        rec2 = r2.json()
+        p1 = Path(rec1["image_file"])
+        p2 = Path(rec2["image_file"])
+        assert p1.exists() and p2.exists()
+
+        del1 = tc.delete(f"/api/history/{rec1['id']}")
+        assert del1.status_code == 200
+        body1 = del1.json()
+        assert body1["deleted"] is True
+        assert body1["id"] == rec1["id"]
+        assert body1["file_deleted"] is True
+        assert body1["remaining"] == 1
+        assert not p1.exists()
+        assert p2.exists()
+        assert tc.get(rec1["image_url"]).status_code == 404
+        assert tc.get(rec2["image_url"]).status_code == 200
+
+        hist = tc.get("/api/history").json()
+        assert [item["id"] for item in hist] == [rec2["id"]]
+
+        # Deleting the same ID again returns 404
+        assert tc.delete(f"/api/history/{rec1['id']}").status_code == 404
+
+        # 3) Path traversal / invalid IDs are rejected and touch nothing
+        for bad_id in (".hidden", "bad%20id", "..%5Csecret", "a" * 129):
+            r_bad = tc.delete(f"/api/history/{bad_id}")
+            assert r_bad.status_code == 400, (bad_id, r_bad.status_code, r_bad.text)
+        assert tc.delete("/api/history/..%2Fsecret").status_code in (400, 404)
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as exc_info:
+            app.state.inference._delete_image_sync("../secret")
+        assert exc_info.value.status_code == 400
+        assert p2.exists()
+
+        # 4) Orphaned JSONL record (file already absent on disk) still deletes cleanly
+        orphan_id = "20261209_120100_orphan"
+        append_jsonl_safe(
+            out_dir / "history.jsonl",
+            json.dumps(
+                {
+                    "id": orphan_id,
+                    "kind": "image",
+                    "prompt": "orphan",
+                    "image_url": f"/images/{orphan_id}.png",
+                    "image_file": str(out_dir / "images" / f"{orphan_id}.png"),
+                }
+            ),
+        )
+        r_orphan = tc.delete(f"/api/history/{orphan_id}")
+        assert r_orphan.status_code == 200
+        assert r_orphan.json()["file_deleted"] is False
+
+        # 5) Shared filename: deleting one record preserves the PNG still referenced by another
+        shared_png = out_dir / "images" / "shared_img.png"
+        shared_png.write_bytes(base64.b64decode(png_b64))
+        for sid in ("shared_rec_1", "shared_rec_2"):
+            append_jsonl_safe(
+                out_dir / "history.jsonl",
+                json.dumps(
+                    {
+                        "id": sid,
+                        "kind": "image",
+                        "prompt": sid,
+                        "image_url": "/images/shared_img.png",
+                        "image_file": str(shared_png),
+                    }
+                ),
+            )
+        r_sh1 = tc.delete("/api/history/shared_rec_1")
+        assert r_sh1.status_code == 200
+        assert r_sh1.json()["file_deleted"] is False
+        assert shared_png.exists()
+
+        # Deleting the second record removes the now-unreferenced file
+        r_sh2 = tc.delete("/api/history/shared_rec_2")
+        assert r_sh2.status_code == 200
+        assert r_sh2.json()["file_deleted"] is True
+        assert not shared_png.exists()
+
+        # 6) Symlink target inside images_dir is refused with 400 (neither target nor record deleted)
+        outside = tmp_path / "outside_secret.png"
+        outside.write_bytes(b"SECRET")
+        sym_png = out_dir / "images" / "sym_rec.png"
+        sym_png.symlink_to(outside)
+        append_jsonl_safe(
+            out_dir / "history.jsonl",
+            json.dumps(
+                {
+                    "id": "sym_rec",
+                    "kind": "image",
+                    "prompt": "symlink",
+                    "image_url": "/images/sym_rec.png",
+                    "image_file": str(sym_png),
+                }
+            ),
+        )
+        r_sym = tc.delete("/api/history/sym_rec")
+        assert r_sym.status_code == 400
+        assert outside.exists() and outside.read_bytes() == b"SECRET"
+        assert sym_png.is_symlink()
+        assert any(item["id"] == "sym_rec" for item in tc.get("/api/history").json())
+        sym_png.unlink()
+
+        # 7) Tampered image_url traversal in history record is refused with 400
+        append_jsonl_safe(
+            out_dir / "history.jsonl",
+            json.dumps(
+                {
+                    "id": "evil_url_rec",
+                    "kind": "image",
+                    "prompt": "evil",
+                    "image_url": "/images/../outside_secret.png",
+                }
+            ),
+        )
+        r_evil = tc.delete("/api/history/evil_url_rec")
+        assert r_evil.status_code == 400
+        assert outside.exists()
+
+        # 8) Unlink failure rolls back history.jsonl and hides raw OS path
+        def _fail_unlink(*_args: object, **_kwargs: object) -> None:
+            raise PermissionError(13, "Permission denied", str(p2))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "unlink", _fail_unlink)
+            r_perm = tc.delete(f"/api/history/{rec2['id']}")
+        assert r_perm.status_code == 500
+        assert str(p2) not in r_perm.json()["detail"]
+        assert p2.exists()
+        assert any(item["id"] == rec2["id"] for item in tc.get("/api/history").json())
+
+    # 9) Symlinked images_dir itself is refused with 400
+    out_sym = tmp_path / "outputs_sym"
+    real_dir = tmp_path / "real_images_outside"
+    real_dir.mkdir(parents=True)
+    victim = real_dir / "victim.png"
+    victim.write_bytes(b"KEEP_ME")
+    out_sym.mkdir(parents=True)
+    (out_sym / "images").symlink_to(real_dir)
+    append_jsonl_safe(
+        out_sym / "history.jsonl",
+        json.dumps({"id": "dir_sym_rec", "kind": "image", "image_url": "/images/victim.png"}),
+    )
+    cfg_sym = load_settings(models_file=models_copy, state_dir=tmp_path / "state_sym", output_dir=out_sym)
+    app_sym = create_app(settings=cfg_sym)
+    with TestClient(app_sym) as tc_sym:
+        r_dir_sym = tc_sym.delete("/api/history/dir_sym_rec")
+        assert r_dir_sym.status_code == 400
+        assert victim.exists()
+
+    # 10) Regression tests for Astra Round 1 findings
+    out_r2 = tmp_path / "outputs_r2"
+    cfg_r2 = load_settings(models_file=models_copy, state_dir=tmp_path / "state_r2", output_dir=out_r2)
+    app_r2 = create_app(settings=cfg_r2, transport=httpx.MockTransport(_gen_handler))
+    with TestClient(app_r2) as tc2:
+        imgs_r2 = out_r2 / "images"
+        hist_r2 = out_r2 / "history.jsonl"
+
+        # 10a) Duplicate IDs rejected with 409 before touching history or either PNG
+        dup_a = imgs_r2 / "dup_a.png"
+        dup_b = imgs_r2 / "dup_b.png"
+        dup_a.write_bytes(base64.b64decode(png_b64))
+        dup_b.write_bytes(base64.b64decode(png_b64))
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "dup_id", "prompt": "first", "image_url": "/images/dup_a.png", "image_file": str(dup_a)}),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "dup_id", "prompt": "second", "image_url": "/images/dup_b.png", "image_file": str(dup_b)}),
+        )
+        r_dup = tc2.delete("/api/history/dup_id")
+        assert r_dup.status_code == 409
+        assert dup_a.exists() and dup_b.exists()
+        assert len([x for x in tc2.get("/api/history").json() if x["id"] == "dup_id"]) == 2
+
+        # 10b) Filesystem identity shared-file protection (case alias on case-insensitive FS + hardlink everywhere)
+        case_file = imgs_r2 / "CaseShared.png"
+        case_file.write_bytes(base64.b64decode(png_b64))
+        if (imgs_r2 / "caseshared.png").exists() and os.path.samefile(case_file, imgs_r2 / "caseshared.png"):
+            append_jsonl_safe(
+                hist_r2,
+                json.dumps(
+                    {
+                        "id": "case_upper",
+                        "prompt": "upper",
+                        "image_url": "/images/CaseShared.png",
+                        "image_file": str(imgs_r2 / "CaseShared.png"),
+                    }
+                ),
+            )
+            append_jsonl_safe(
+                hist_r2,
+                json.dumps(
+                    {
+                        "id": "case_lower",
+                        "prompt": "lower",
+                        "image_url": "/images/caseshared.png",
+                        "image_file": str(imgs_r2 / "caseshared.png"),
+                    }
+                ),
+            )
+            r_case = tc2.delete("/api/history/case_upper")
+            assert r_case.status_code == 200
+            assert r_case.json()["file_deleted"] is False
+            assert case_file.exists()
+            assert tc2.get("/images/caseshared.png").status_code == 200
+
+        hl_a = imgs_r2 / "hardlink_a.png"
+        hl_b = imgs_r2 / "hardlink_b.png"
+        hl_a.write_bytes(base64.b64decode(png_b64))
+        os.link(hl_a, hl_b)
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "hl_1", "prompt": "hl1", "image_url": "/images/hardlink_a.png", "image_file": str(hl_a)}),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "hl_2", "prompt": "hl2", "image_url": "/images/hardlink_b.png", "image_file": str(hl_b)}),
+        )
+        r_hl = tc2.delete("/api/history/hl_1")
+        assert r_hl.status_code == 200
+        assert r_hl.json()["file_deleted"] is False
+        assert hl_a.exists() and hl_b.exists()
+
+        # 10b-ii) Retained URL-only records with query string (?v=1) or normalized dot segments (/images/./...) protect the PNG
+        q_png = imgs_r2 / "shared_query.png"
+        q_png.write_bytes(base64.b64decode(png_b64))
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "q_plain", "prompt": "plain", "image_url": "/images/shared_query.png"}),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "q_ver", "prompt": "versioned", "image_url": "/images/shared_query.png?v=1"}),
+        )
+        r_q = tc2.delete("/api/history/q_plain")
+        assert r_q.status_code == 200
+        assert r_q.json()["file_deleted"] is False
+        assert q_png.exists()
+        assert tc2.get("/images/shared_query.png?v=1").status_code == 200
+
+        dot_png = imgs_r2 / "dot_shared.png"
+        dot_png.write_bytes(base64.b64decode(png_b64))
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "dot_plain", "prompt": "plain", "image_url": "/images/dot_shared.png"}),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "dot_rel", "prompt": "dot", "image_url": "/images/./dot_shared.png"}),
+        )
+        r_dot = tc2.delete("/api/history/dot_plain")
+        assert r_dot.status_code == 200
+        assert r_dot.json()["file_deleted"] is False
+        assert dot_png.exists()
+        assert tc2.get("/images/./dot_shared.png").status_code == 200
+
+        # 10b-iii) Surviving symlink inside images_dir pointing to the target PNG protects the PNG
+        sym_target = imgs_r2 / "sym_kept_target.png"
+        sym_alias = imgs_r2 / "sym_kept_alias.png"
+        sym_target.write_bytes(base64.b64decode(png_b64))
+        sym_alias.symlink_to(sym_target.name)
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps(
+                {
+                    "id": "sym_kept_orig",
+                    "prompt": "orig",
+                    "image_url": "/images/sym_kept_target.png",
+                    "image_file": str(sym_target),
+                }
+            ),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "sym_kept_alias", "prompt": "alias", "image_url": "/images/sym_kept_alias.png"}),
+        )
+        r_sym_kept = tc2.delete("/api/history/sym_kept_orig")
+        assert r_sym_kept.status_code == 200
+        assert r_sym_kept.json()["file_deleted"] is False
+        assert sym_target.exists()
+        assert tc2.get("/images/sym_kept_alias.png").status_code == 200
+
+        # 10b-iv) Surviving percent-encoded / spaced alias (/images/My%20Cover.png) protects the PNG
+        space_target = imgs_r2 / "space_target.png"
+        space_alias = imgs_r2 / "My Cover.png"
+        space_target.write_bytes(base64.b64decode(png_b64))
+        space_alias.symlink_to(space_target.name)
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps(
+                {
+                    "id": "space_orig",
+                    "prompt": "orig",
+                    "image_url": "/images/space_target.png",
+                    "image_file": str(space_target),
+                }
+            ),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "space_alias", "prompt": "cover", "image_url": "/images/My%20Cover.png"}),
+        )
+        r_space = tc2.delete("/api/history/space_orig")
+        assert r_space.status_code == 200
+        assert r_space.json()["file_deleted"] is False
+        assert space_target.exists()
+        assert tc2.get("/images/My%20Cover.png").status_code == 200
+
+        # 10b-v) Shared symlink target is still refused with 400 and leaves both rows untouched
+        shared_sym_outside = tmp_path / "shared_sym_outside.png"
+        shared_sym_outside.write_bytes(b"KEEP")
+        shared_sym = imgs_r2 / "shared_sym.png"
+        shared_sym.symlink_to(shared_sym_outside)
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps(
+                {
+                    "id": "shared_sym_1",
+                    "prompt": "sym1",
+                    "image_url": "/images/shared_sym.png",
+                    "image_file": str(shared_sym),
+                }
+            ),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps(
+                {
+                    "id": "shared_sym_2",
+                    "prompt": "sym2",
+                    "image_url": "/images/shared_sym.png",
+                    "image_file": str(shared_sym),
+                }
+            ),
+        )
+        assert tc2.delete("/api/history/shared_sym_1").status_code == 400
+        surviving_ids = {item["id"] for item in tc2.get("/api/history").json()}
+        assert {"shared_sym_1", "shared_sym_2"}.issubset(surviving_ids)
+        assert shared_sym.is_symlink() and shared_sym_outside.exists()
+
+        # 10c) Literal Unicode U+2028 / U+2029 in prompt works identically in GET and DELETE
+        u_prompt = "line1\u2028line2\u2029end"
+        ru1 = tc2.post("/api/generate", json={"prompt": u_prompt})
+        ru2 = tc2.post("/api/generate", json={"prompt": "normal prompt"})
+        assert ru1.status_code == 200 and ru2.status_code == 200
+        u_rec1 = ru1.json()
+        u_rec2 = ru2.json()
+        assert any(item.get("prompt") == u_prompt for item in tc2.get("/api/history").json())
+        assert tc2.delete(f"/api/history/{u_rec2['id']}").status_code == 200
+        assert any(
+            item["id"] == u_rec1["id"] and item.get("prompt") == u_prompt
+            for item in tc2.get("/api/history").json()
+        )
+        assert tc2.delete(f"/api/history/{u_rec1['id']}").status_code == 200
+        assert not Path(u_rec1["image_file"]).exists()
+
+        # 10d) Conflicting image_url vs image_file and non-PNG filenames are rejected with 400
+        f_a = imgs_r2 / "conflict_a.png"
+        f_b = imgs_r2 / "conflict_b.png"
+        f_txt = imgs_r2 / "notes.txt"
+        f_a.write_bytes(base64.b64decode(png_b64))
+        f_b.write_bytes(base64.b64decode(png_b64))
+        f_txt.write_text("do not delete", encoding="utf-8")
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps(
+                {
+                    "id": "conflict_rec",
+                    "prompt": "conflict",
+                    "image_url": "/images/conflict_a.png",
+                    "image_file": str(f_b),
+                }
+            ),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps(
+                {
+                    "id": "outside_file_rec",
+                    "prompt": "outside",
+                    "image_url": "/images/conflict_a.png",
+                    "image_file": str(tmp_path / "conflict_a.png"),
+                }
+            ),
+        )
+        append_jsonl_safe(
+            hist_r2,
+            json.dumps({"id": "non_png_rec", "prompt": "txt", "image_url": "/images/notes.txt"}),
+        )
+        assert tc2.delete("/api/history/conflict_rec").status_code == 400
+        assert tc2.delete("/api/history/outside_file_rec").status_code == 400
+        assert tc2.delete("/api/history/non_png_rec").status_code == 400
+        assert f_a.exists() and f_b.exists() and f_txt.exists()
+
+        # Single-field legacy records (image_file only or image_url only) still delete cleanly
+        leg_file = imgs_r2 / "legacy_only_file.png"
+        leg_url = imgs_r2 / "legacy_only_url.png"
+        leg_file.write_bytes(base64.b64decode(png_b64))
+        leg_url.write_bytes(base64.b64decode(png_b64))
+        append_jsonl_safe(hist_r2, json.dumps({"id": "legacy_file", "image_file": str(leg_file)}))
+        append_jsonl_safe(hist_r2, json.dumps({"id": "legacy_url", "image_url": "/images/legacy_only_url.png"}))
+        assert tc2.delete("/api/history/legacy_file").status_code == 200
+        assert tc2.delete("/api/history/legacy_url").status_code == 200
+        assert not leg_file.exists() and not leg_url.exists()
+
+    # 10e) Symlinked history.jsonl is refused across GET, DELETE, and append_jsonl_safe
+    out_hsym = tmp_path / "outputs_hsym"
+    (out_hsym / "images").mkdir(parents=True)
+    real_hist = tmp_path / "external_history.jsonl"
+    real_png = out_hsym / "images" / "hsym_img.png"
+    real_png.write_bytes(base64.b64decode(png_b64))
+    real_hist.write_text(
+        json.dumps({"id": "hsym_1", "image_url": "/images/hsym_img.png", "image_file": str(real_png)}) + "\n",
+        encoding="utf-8",
+    )
+    (out_hsym / "history.jsonl").symlink_to(real_hist)
+    cfg_hsym = load_settings(models_file=models_copy, state_dir=tmp_path / "state_hsym", output_dir=out_hsym)
+    app_hsym = create_app(settings=cfg_hsym)
+    with TestClient(app_hsym) as tc_h:
+        assert tc_h.get("/api/history").status_code == 400
+        assert tc_h.delete("/api/history/hsym_1").status_code == 400
+        assert (out_hsym / "history.jsonl").is_symlink()
+        assert real_png.exists()
+    with pytest.raises(OSError):
+        append_jsonl_safe(out_hsym / "history.jsonl", json.dumps({"id": "should_fail"}))
+    assert "should_fail" not in real_hist.read_text(encoding="utf-8")
+
+    # 10f) FIFO at history.jsonl fails fast with O_NONBLOCK inside a timeout-enforced subprocess
+    if hasattr(os, "mkfifo"):
+        import subprocess
+        import sys
+
+        out_fifo = tmp_path / "outputs_fifo"
+        (out_fifo / "images").mkdir(parents=True)
+        fifo_hist = out_fifo / "history.jsonl"
+        os.mkfifo(fifo_hist)
+        fifo_script = """
+import json, sys
+from pathlib import Path
+from fastapi.testclient import TestClient
+from colab_studio.config import load_settings
+from colab_studio.locking import append_jsonl_safe
+from colab_studio.web import create_app
+
+models_file = Path(sys.argv[1])
+state_dir = Path(sys.argv[2])
+out_dir = Path(sys.argv[3])
+cfg = load_settings(models_file=models_file, state_dir=state_dir, output_dir=out_dir)
+app = create_app(settings=cfg)
+with TestClient(app) as tc:
+    assert tc.get("/api/history").status_code == 400
+    assert tc.delete("/api/history/any_id").status_code == 400
+try:
+    append_jsonl_safe(out_dir / "history.jsonl", json.dumps({"id": "fifo_write"}))
+except OSError:
+    pass
+else:
+    raise AssertionError("append_jsonl_safe should fail on FIFO")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", fifo_script, str(models_copy), str(tmp_path / "state_fifo"), str(out_fifo)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+    # 11) Frontend markup wires delete button cleanly without inline onclick=
+    html_src = (REPO_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    assert "onclick=" not in html_src
+    assert "confirmDeleteImage" in html_src
+    assert "removeImageCardLocally" in html_src
+    assert "method: 'DELETE'" in html_src
+    assert "/api/history/" in html_src

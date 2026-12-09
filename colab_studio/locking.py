@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -123,11 +125,21 @@ def append_jsonl_safe(history_file: Path, line_json: str) -> None:
     encoded = (line_json + "\n").encode("utf-8")
     with file_lock(lock_path_for(history_file)):
         history_file.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(history_file), flags, 0o644)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "History file is not a regular file", str(history_file))
+        except BaseException:
+            os.close(fd)
+            raise
+
         # Heal any trailing line missing '\n':
         # - Preserve a complete JSON object that only lacked a trailing newline (e.g. hand-edited/legacy file).
         # - Truncate only genuinely incomplete/corrupted fragments left by a prior hard crash.
-        if history_file.exists():
-            raw = history_file.read_bytes()
+        with os.fdopen(fd, "r+b") as fh:
+            raw = fh.read()
             if raw and not raw.endswith(b"\n"):
                 last_nl = raw.rfind(b"\n")
                 tail = raw[last_nl + 1 :]
@@ -140,27 +152,26 @@ def append_jsonl_safe(history_file: Path, line_json: str) -> None:
 
                 if tail_is_valid_record:
                     orig_size = len(raw)
-                    with history_file.open("ab") as sep_fh:
+                    fh.seek(0, os.SEEK_END)
+                    try:
+                        fh.write(b"\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    except OSError:
                         try:
-                            sep_fh.write(b"\n")
-                            sep_fh.flush()
-                            os.fsync(sep_fh.fileno())
+                            fh.truncate(orig_size)
+                            fh.flush()
                         except OSError:
-                            try:
-                                sep_fh.truncate(orig_size)
-                                sep_fh.flush()
-                            except OSError:
-                                pass
-                            raise
+                            pass
+                        raise
                 else:
                     healed_size = last_nl + 1 if last_nl >= 0 else 0
-                    with history_file.open("r+b") as heal_fh:
-                        heal_fh.truncate(healed_size)
-                        heal_fh.flush()
-                        os.fsync(heal_fh.fileno())
+                    fh.truncate(healed_size)
+                    fh.flush()
+                    os.fsync(fh.fileno())
 
-        prev_size = history_file.stat().st_size if history_file.exists() else 0
-        with history_file.open("ab") as fh:
+            fh.seek(0, os.SEEK_END)
+            prev_size = fh.tell()
             try:
                 fh.write(encoded)
                 fh.flush()
